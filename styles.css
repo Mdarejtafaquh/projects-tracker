@@ -472,3 +472,21 @@ body.locked .brand{pointer-events:none}
 .solo.doing .sc{background:var(--gold-l);border-color:var(--gold);color:#7D5813}
 .solo b{font-size:18px;color:var(--navy)}
 .ihead .ph-stats{display:grid}
+
+/* ===== المحرِّر المبسّط: مراحل ← مراحل فرعية ===== */
+.lv-crumbs{display:flex;flex-wrap:wrap;align-items:center;gap:6px;font-size:14px;color:var(--muted);margin-bottom:10px}
+.lv-crumbs button{background:none;border:0;padding:0;font:inherit;color:var(--teal);cursor:pointer;text-decoration:underline;text-underline-offset:3px}
+.lv-crumbs b{color:var(--navy)}
+.lv-title{font-size:16px;color:var(--navy);margin-bottom:10px}
+.lv-list{display:flex;flex-direction:column;gap:8px}
+.lv-row{display:flex;align-items:center;gap:8px;background:#fff;border:1px solid var(--line);border-radius:12px;padding:8px 10px}
+.lv-row input{flex:1;min-width:120px}
+.lv-row .chip{white-space:nowrap}
+.lv-pct{min-width:58px;text-align:center;font-weight:700;color:var(--teal)}
+.lv-open{white-space:nowrap}
+.lv-add{display:flex;gap:8px;margin-top:12px}
+.lv-add input{flex:1}
+@media (max-width:860px){
+  .lv-row{flex-wrap:wrap}
+  .lv-row input{flex-basis:calc(100% - 50px)}
+}

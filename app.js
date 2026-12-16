@@ -6,7 +6,6 @@
    - keys.json: مفتاح البيانات مغلَّف بكل كلمة مرور (PBKDF2)
    ========================================================= */
 
-const DEFAULT_TEMPLATE = ['تصميم الجرافيكس', 'مراجعة الجرافيكس', 'اعتماد الجرافيكس', 'إخراج الفيديو', 'مراجعة الفيديو', 'مراجعة الشيخ', 'التسليم'];
 const PSTATUS = {
   active: { label: 'جارٍ العمل', cls: 's-active', rank: 0 },
   queued: { label: 'في الانتظار', cls: 's-queued', rank: 1 },
@@ -22,7 +21,7 @@ const K_SESSION = 'pt_session_v2', K_SEEN = 'pt_seen_v2', K_KEYS = 'pt_keys_v2';
 const DATA_FILE = 'data.enc.json', KEYS_FILE = 'keys.json', DATA_BRANCH = 'data', ITER = 310000;
 
 let DATA = null, SES = null, CK = null, SHA = null;
-const UI = { pages: {}, drawers: {}, pageCount: {}, hero: 0, filter: 'all', dfilter: 'open', adminSel: null, collapsed: new Set(), modal: null, mainKey: null, dirty: false };
+const UI = { pages: {}, drawers: {}, pageCount: {}, hero: 0, filter: 'all', dfilter: 'open', adminSel: null, adminNode: null, modal: null, mainKey: null, dirty: false };
 const SYNC = { pending: [], running: false, error: '' };
 
 /* ---------- helpers ---------- */
@@ -180,7 +179,7 @@ function leafStep(n) {
   }
   return n.status === 'done' ? null : { label: n.status === 'doing' ? 'جارٍ العمل عليه' : 'لم يبدأ', status: n.status };
 }
-const unitOf = p => (p && p.unit) || 'عنصر';
+const unitOf = p => (p && p.unit) || 'مرحلة';
 const findP = id => DATA.projects.find(p => p.id === id);
 const sortedProjects = list => [...list].sort((a, b) => PSTATUS[a.status].rank - PSTATUS[b.status].rank);
 function globalStats() {
@@ -194,20 +193,19 @@ const openDirs = () => DATA.directives.filter(x => x.status !== 'done');
 const newDirs = () => DATA.directives.filter(x => x.status === 'new');
 
 /* ---------- data ---------- */
+// كل مرحلة: اسم + حالة + مراحل فرعية بداخلها (والمراحل القديمة تتحوّل إلى فرعية)
 function normNode(i) {
+  const ch = Array.isArray(i.children) && i.children.length ? i.children : (Array.isArray(i.stages) ? i.stages : []);
   return {
     id: String(i.id || uid()), name: i.name || '', note: i.note || '',
     status: SSTATUS[i.status] ? i.status : 'todo',
-    stages: (Array.isArray(i.stages) ? i.stages : []).map(s => ({
-      id: String(s.id || uid()), name: s.name || '', status: SSTATUS[s.status] ? s.status : 'todo', date: s.date || '', note: s.note || '',
-    })),
-    children: (Array.isArray(i.children) ? i.children : []).map(normNode),
+    stages: [],
+    children: ch.map(normNode),
   };
 }
 function normalize(d) {
   d = d && typeof d === 'object' ? d : {};
   const site = Object.assign({ title: 'متابعة المشاريع', subtitle: 'لوحة متابعة الأعمال الجارية' }, d.site);
-  const stageTemplate = Array.isArray(d.stageTemplate) && d.stageTemplate.length ? d.stageTemplate.map(String) : [...DEFAULT_TEMPLATE];
   const projects = (Array.isArray(d.projects) ? d.projects : []).map(p => ({
     id: String(p.id || uid()), name: p.name || 'مشروع', desc: p.desc || '', unit: p.unit || '',
     status: PSTATUS[p.status] ? p.status : 'queued', currentItemId: p.currentItemId || null,
@@ -219,9 +217,8 @@ function normalize(d) {
     status: DSTATUS[x.status] ? x.status : 'new', reply: x.reply || '', replyDate: x.replyDate || '', doneDate: x.doneDate || '',
   }));
   const log = (Array.isArray(d.log) ? d.log : []).slice(0, 300);
-  return { site, stageTemplate, projects, directives, log, updated: d.updated || '' };
+  return { site, projects, directives, log, updated: d.updated || '' };
 }
-const newStages = (d, ids) => d.stageTemplate.map((name, k) => ({ id: ids[k] || uid(), name, status: 'todo', date: '', note: '' }));
 function find(d, pid, iid, sid) {
   const p = pid ? d.projects.find(x => x.id === pid) : null;
   const l = p && iid ? locate(p, iid) : null;
@@ -426,7 +423,7 @@ function renderKeep() {
 function softRender() {
   if (!SES || !DATA) return;
   renderChrome();
-  if ($('#dlg').open) { if (UI.modal?.type === 'item') drawModal(); UI.dirty = true; return; }
+  if ($('#dlg').open) { UI.dirty = true; return; }
   const ae = document.activeElement;
   if (ae && ae.matches('input,textarea,select') && $('#view').contains(ae)) { UI.dirty = true; return; }
   renderKeep();
@@ -640,7 +637,7 @@ function viewHome(v) {
     <aside class="side">
       <div class="stats">
         <div class="card tile"><b>${num(ps.length)}</b><span>مشروع<br>${num(act.length)} قيد العمل</span></div>
-        <div class="card tile"><b>${num(st.itemsDone)}<small> / ${num(st.items)}</small></b><span>عنصر رئيسي<br>اكتمل</span></div>
+        <div class="card tile"><b>${num(st.itemsDone)}<small> / ${num(st.items)}</small></b><span>مرحلة رئيسية<br>اكتملت</span></div>
         <div class="card tile"><b>${num(P(st.f))}٪</b><span>نسبة الإنجاز<br>في كل المشاريع</span></div>
       </div>
       <div class="card recent">
@@ -656,7 +653,7 @@ function viewHome(v) {
   if (hp) {
     const cl = currentLeaf(hp), top = cl ? (cl.path[0] || cl.n) : null;
     paged('hero-items', $('#pg-hero'), hp.items, {
-      minW: 400, h: 40, gap: 8, empty: 'لم تُضَف عناصر لهذا المشروع بعد',
+      minW: 400, h: 40, gap: 8, empty: 'لم تُضَف مراحل بعد',
       render: n => `<a class="hrow" href="#/p/${hp.id}/v/${n.id}" title="${esc(n.name)}"><span class="hname">${top === n && hp.status === 'active' ? '<i class="dot"></i>' : ''}${esc(n.name)}</span>${pipeline(n, true)}<span class="hp">${num(P(nodeProgress(n)))}٪</span></a>`,
     });
   }
@@ -686,12 +683,12 @@ function heroHTML(p, act) {
       <div class="split">
         <div><b>${num(P(f))}٪</b><span>اكتمل</span></div>
         <div class="rem"><b>${num(100 - P(f))}٪</b><span>متبقٍّ</span></div>
-        <div><b>${num(delivered)} / ${num(p.items.length)}</b><span>${esc(unitOf(p))} مكتمل</span></div>
+        <div><b>${num(delivered)} / ${num(p.items.length)}</b><span>${esc(unitOf(p))} مكتملة</span></div>
       </div>
       ${nowLine(p)}
     </div>
   </div>
-  <div class="hero-items-h"><h3>محتوى المشروع</h3><a class="btn sm" href="#/p/${p.id}">التفاصيل الكاملة ←</a></div>
+  <div class="hero-items-h"><h3>مراحل المشروع</h3><a class="btn sm" href="#/p/${p.id}">التفاصيل الكاملة ←</a></div>
   <div class="paged" id="pg-hero"></div>`;
 }
 function heroEmpty() {
@@ -722,9 +719,9 @@ function projectCard(p) {
   const delivered = p.items.filter(nodeDone).length;
   const s = cl && leafStep(cl.n);
   const now = p.items.length && delivered === p.items.length ? 'اكتمل المشروع كله'
-    : cl ? `${p.status === 'active' ? 'الآن' : 'متوقف عند'}: <b>${esc(pathName(p, cl.n.id))}</b>${s && cl.n.stages.length ? ' ← ' + esc(s.label) : ''}` : 'لم يُضَف محتوى بعد';
+    : cl ? `${p.status === 'active' ? 'الآن' : 'متوقف عند'}: <b>${esc(pathName(p, cl.n.id))}</b>${s && cl.n.stages.length ? ' ← ' + esc(s.label) : ''}` : 'لم تُضَف مراحل بعد';
   return `<a class="card pcard" href="#/p/${p.id}">
-    <div class="pc-head">${pill(p.status)}<span class="pc-count">${num(delivered)} من ${num(p.items.length)} ${esc(unitOf(p))} مكتمل</span></div>
+    <div class="pc-head">${pill(p.status)}<span class="pc-count">${num(delivered)} من ${num(p.items.length)} ${esc(unitOf(p))} مكتملة</span></div>
     <h3>${esc(p.name)}</h3>
     ${p.desc ? `<p class="desc">${esc(p.desc)}</p>` : '<p class="desc">&nbsp;</p>'}
     ${bar(f)}
@@ -741,7 +738,7 @@ function actionsFor(pid, iid) {
 function nodeRows(key, el, p, list) {
   const cl = currentLeaf(p), curIds = cl ? new Set([...cl.path, cl.n].map(n => n.id)) : new Set();
   paged(key, el, list, {
-    cols: 1, h: innerWidth <= 860 ? 92 : 78, gap: 10, empty: 'لم يُضَف محتوى هنا بعد',
+    cols: 1, h: innerWidth <= 860 ? 92 : 78, gap: 10, empty: 'لم تُضَف مراحل هنا بعد',
     render: (n, k) => {
       const cur = curIds.has(n.id);
       return `<a class="irow ${cur ? 'cur' : ''}" href="#/p/${p.id}/v/${n.id}">
@@ -762,7 +759,7 @@ function countsBox(list) {
     <div class="ms"><b>${num(list.length - done - prog)}</b><span>لم يبدأ</span></div>
   </div>`;
 }
-const legendHTML = '<div class="legend"><span><i class="l-done"></i>تمّت</span><span><i class="l-doing"></i>جارية الآن</span><span><i class="l-todo"></i>لم تبدأ</span><span class="sp"></span><span>اضغط على أي عنصر لفتح تفاصيله</span></div>';
+const legendHTML = '<div class="legend"><span><i class="l-done"></i>تمّت</span><span><i class="l-doing"></i>جارية الآن</span><span><i class="l-todo"></i>لم تبدأ</span><span class="sp"></span><span>اضغط على أي مرحلة لفتح تفاصيلها</span></div>';
 
 function viewProject(v, r) {
   const p = findP(r.pid);
@@ -900,7 +897,7 @@ function openCompose(pre = {}) {
     <label class="fl">النص<textarea id="dText" rows="4" placeholder="${pre.focus ? 'ملاحظة مع الطلب (اختياري)…' : 'اكتب التوجيه أو التنبيه…'}"></textarea></label>
     <div class="form-grid">
       <label>بخصوص مشروع (اختياري)<select id="dProj"><option value="">— عام —</option>${ps.map(p => `<option value="${p.id}" ${pre.pid === p.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select></label>
-      <label>فيديو محدد (اختياري)<select id="dItem">${itemOptions(pre.pid, pre.iid)}</select></label>
+      <label>مرحلة محددة (اختياري)<select id="dItem">${itemOptions(pre.pid, pre.iid)}</select></label>
     </div>
     <div class="fl">الأهمية<div class="seg-status" id="dPrio">${Object.entries(PRIO).map(([k, s]) => `<label class="segr"><input type="radio" name="prio" value="${k}" ${k === (pre.focus ? 'important' : 'normal') ? 'checked' : ''}><span>${s.label}</span></label>`).join('')}</div></div>
     <label class="chk"><input type="checkbox" id="dFocus" ${pre.focus ? 'checked' : ''}> اطلب البدء في العمل عليه الآن</label>
@@ -968,60 +965,47 @@ function viewAdmin(v) {
 
 function projectEd(p) {
   if (!p) return `<div class="hero-empty"><h2>أضف مشروعك الأول</h2><p>اكتب اسم المشروع في القائمة الجانبية ثم «إضافة».</p></div>`;
-  const f = projectProgress(p);
-  const dirs = DATA.directives.filter(x => x.pid === p.id && x.status !== 'done');
-  return `<div class="ed-h">
-      <input class="title-in" data-bind="p.name" data-pid="${p.id}" value="${esc(p.name)}" aria-label="اسم المشروع">
-      <button class="btn ghost danger sm" data-act="del-project" data-pid="${p.id}">حذف المشروع</button>
-    </div>
-    <div class="form-grid ed-meta">
-      <label>وصف مختصر يظهر للشيخ (اختياري)<input data-bind="p.desc" data-pid="${p.id}" value="${esc(p.desc)}"></label>
-      <label>اسم العنصر الرئيسي في هذا المشروع<input data-bind="p.unit" data-pid="${p.id}" value="${esc(p.unit)}" placeholder="مثل: فيديو، مرحلة، درس، باب" list="unitList"></label>
-      <datalist id="unitList"><option value="فيديو"><option value="مرحلة"><option value="درس"><option value="باب"><option value="مجلس"><option value="حلقة"></datalist>
-    </div>
-    <div class="workrow">
-      <div class="seg-status">${Object.entries(PSTATUS).map(([k, s]) => `<button class="${p.status === k ? 'on ' + s.cls : ''}" data-act="pstatus" data-pid="${p.id}" data-s="${k}">${s.label}</button>`).join('')}</div>
-      ${p.status !== 'active' ? `<button class="btn primary" data-act="pstatus" data-pid="${p.id}" data-s="active">▶ أعمل عليه الآن</button>` : '<span class="pill live"><i class="dot"></i>يظهر في الرئيسية كمشروع جارٍ</span>'}
-      <span class="hint" style="margin:0 auto 0 0">الإنجاز: <b>${num(P(f))}٪</b></span>
-    </div>
-    ${dirs.length ? `<div class="ed-dirs"><h4>📩 توجيهات الشيخ على هذا المشروع</h4>${dirs.map(x => `<div class="ed-dir ${x.priority}"><span class="pill ${PRIO[x.priority].cls}">${PRIO[x.priority].label}</span><span class="t">${esc(x.text)}</span><a href="#/inbox" class="hint" style="margin:0">في صندوق التوجيهات ←</a></div>`).join('')}</div>` : ''}
-    <div class="ed-sec">
-      <div class="tree-h"><h4>محتوى المشروع</h4><button class="btn primary" data-act="add-kids" data-pid="${p.id}">＋ إضافة ${esc(unitOf(p))}</button></div>
-      <div class="howbox">
-        <b>كيف أرتّب المشروع؟</b>
-        <span><b>＋</b> بجوار أي عنصر يضيف بداخله عناصر فرعية (مرحلة كبيرة ← مراحل فرعية ← …) بلا حدّ.</span>
-        <span>العنصر الذي ليس بداخله شيء: إمّا له <b>مراحل عمل</b> تضغط عليها (لم تبدأ ← جارية ← تمّت)، أو تعلّمه كله <b>تمّ</b> بضغطة.</span>
-        <span>النسبة تُحسب تلقائيًا من الأسفل إلى الأعلى. <b>●</b> = ما تعمل عليه الآن، <b>✎</b> = تعديل المراحل والملاحظات.</span>
+  const l = UI.adminNode ? locate(p, UI.adminNode) : null;
+  if (!l) UI.adminNode = null;
+  const lvl = l ? l.node : null, list = lvl ? kids(lvl) : p.items;
+  const dirs = lvl ? [] : DATA.directives.filter(x => x.pid === p.id && x.status !== 'done');
+  const trail = [{ id: '', name: p.name }, ...(l ? [...l.path, lvl] : [])];
+  const crumbs = `<div class="lv-crumbs">${trail.map((t, k) => k === trail.length - 1 ? `<b>${esc(t.name)}</b>` : `<button data-act="anode" data-id="${t.id}">${esc(t.name)}</button><span>‹</span>`).join('')}</div>`;
+  const head = lvl
+    ? `<div class="ed-h">
+        <button class="btn ghost sm" data-act="anode" data-id="${l.path.length ? l.path[l.path.length - 1].id : ''}">→ رجوع</button>
+        <input class="title-in" data-bind="i.name" data-pid="${p.id}" data-iid="${lvl.id}" value="${esc(lvl.name)}" aria-label="اسم المرحلة">
+      </div>`
+    : `<div class="ed-h">
+        <input class="title-in" data-bind="p.name" data-pid="${p.id}" value="${esc(p.name)}" aria-label="اسم المشروع">
+        <button class="btn ghost danger sm" data-act="del-project" data-pid="${p.id}">حذف المشروع</button>
       </div>
-      ${p.items.length ? `<div class="tree">${treeRows(p, p.items, '', 0)}</div>` : `<div class="empty" style="height:auto;margin-top:10px">المشروع فارغ — اضغط «＋ إضافة ${esc(unitOf(p))}» لتضيف أول عناصره</div>`}
-    </div>`;
-}
-function treeRows(p, list, prefix, depth) {
-  const cl = currentLeaf(p);
-  return list.map((n, k) => {
-    const no = prefix ? `${prefix}.${num(k + 1)}` : num(k + 1);
-    const group = isGroup(n), closed = UI.collapsed.has(n.id), cur = cl && cl.n === n;
-    const ids = `data-pid="${p.id}" data-iid="${n.id}"`;
-    let body;
-    if (group) body = closed ? `<div class="hint grp-sum">${stageLine(n)} · ${num(kids(n).length)} عنصر بداخله (مطويّ)</div>` : `<div class="kids">${treeRows(p, kids(n), no, depth + 1)}</div>`;
-    else if (n.stages.length) body = `<div class="chips">${n.stages.map(s => `<button class="chip ${s.status}" data-act="cycle" ${ids} data-sid="${s.id}" title="${SSTATUS[s.status]}${s.date ? ' — ' + fmtDate(s.date) : ''}">${s.status === 'done' ? '✓ ' : s.status === 'doing' ? '● ' : ''}${esc(s.name)}</button>`).join('')}</div>`;
-    else body = `<div class="chips"><button class="chip ${n.status}" data-act="cycle-node" ${ids}>${n.status === 'done' ? '✓ تمّ' : n.status === 'doing' ? '● جارٍ العمل عليه' : 'لم يبدأ — اضغط للتغيير'}</button><span class="hint" style="margin:0">بلا مراحل عمل (أضفها من ✎ إن أردت)</span></div>`;
-    return `<div class="arow ${cur ? 'cur' : ''} ${group ? 'grp' : ''} d${Math.min(depth, 3)}">
-      <div class="ar-top">
-        ${group ? `<button class="ico tog" data-act="toggle" data-id="${n.id}" title="${closed ? 'فتح' : 'طيّ'}">${closed ? '◂' : '▾'}</button>` : ''}
-        <span class="inum">${no}</span>
-        <input data-bind="i.name" ${ids} value="${esc(n.name)}" aria-label="الاسم">
-        <span class="pct">${num(P(nodeProgress(n)))}٪</span>
-        ${group ? '' : `<button class="ico ${cur ? 'on' : ''}" data-act="set-current" ${ids} title="هذا ما أعمل عليه الآن">●</button>`}
-        <button class="ico add" data-act="add-kids" ${ids} title="إضافة عناصر فرعية داخل «${esc(n.name)}»">＋</button>
-        <button class="ico" data-act="edit-item" ${ids} title="تعديل: المراحل والملاحظات">✎</button>
-        <button class="ico" data-act="move" ${ids} data-d="-1" title="تحريك لأعلى" ${k === 0 ? 'disabled' : ''}>↑</button>
-        <button class="ico" data-act="move" ${ids} data-d="1" title="تحريك لأسفل" ${k === list.length - 1 ? 'disabled' : ''}>↓</button>
-        <button class="ico danger" data-act="del-item" ${ids} title="حذف">✕</button>
+      <div class="workrow">
+        <div class="seg-status">${Object.entries(PSTATUS).map(([k, s]) => `<button class="${p.status === k ? 'on ' + s.cls : ''}" data-act="pstatus" data-pid="${p.id}" data-s="${k}">${s.label}</button>`).join('')}</div>
+        <span class="hint" style="margin:0 auto 0 0">الإنجاز: <b>${num(P(projectProgress(p)))}٪</b></span>
       </div>
-      ${body}
+      ${dirs.length ? `<div class="ed-dirs"><h4>📩 توجيهات الشيخ على هذا المشروع</h4>${dirs.map(x => `<div class="ed-dir ${x.priority}"><span class="pill ${PRIO[x.priority].cls}">${PRIO[x.priority].label}</span><span class="t">${esc(x.text)}</span><a href="#/inbox" class="hint" style="margin:0">في صندوق التوجيهات ←</a></div>`).join('')}</div>` : ''}`;
+  const rows = list.map((n, k) => {
+    const ids = `data-pid="${p.id}" data-iid="${n.id}"`, c = kids(n).length;
+    const st = c
+      ? `<span class="lv-pct">${num(P(nodeProgress(n)))}٪</span>`
+      : `<button class="chip ${n.status}" data-act="cycle-node" ${ids} title="اضغط لتغيير الحالة">${n.status === 'done' ? '✓ تمّت' : n.status === 'doing' ? '● جارية' : 'لم تبدأ'}</button>`;
+    return `<div class="lv-row">
+      <span class="inum">${num(k + 1)}</span>
+      <input data-bind="i.name" ${ids} value="${esc(n.name)}" aria-label="اسم المرحلة">
+      ${st}
+      <button class="btn sm lv-open" data-act="anode" data-id="${n.id}">${c ? `مراحلها الفرعية (${num(c)})` : 'مراحل فرعية'} ←</button>
+      <button class="ico" data-act="move" ${ids} data-d="-1" title="لأعلى" ${k === 0 ? 'disabled' : ''}>↑</button>
+      <button class="ico" data-act="move" ${ids} data-d="1" title="لأسفل" ${k === list.length - 1 ? 'disabled' : ''}>↓</button>
+      <button class="ico danger" data-act="del-item" ${ids} title="حذف">✕</button>
     </div>`;
   }).join('');
+  return `${l ? crumbs : ''}${head}
+    <div class="ed-sec">
+      <h4 class="lv-title">${lvl ? `المراحل الفرعية داخل «${esc(lvl.name)}»` : 'مراحل المشروع'}</h4>
+      <div class="lv-list">${rows || '<p class="hint" style="margin:6px 0">لا توجد مراحل بعد.</p>'}</div>
+      <div class="lv-add"><input id="newStage" placeholder="اسم المرحلة" data-enter="add-stage" data-pid="${p.id}"><button class="btn primary" data-act="add-stage" data-pid="${p.id}">＋ إضافة مرحلة</button></div>
+    </div>`;
 }
 function settingsEd() {
   const pwBox = (role, title) => `<div class="secbox"><h4>${title}</h4>
@@ -1033,9 +1017,6 @@ function settingsEd() {
         <label>عنوان الصفحة<input data-bind="site.title" value="${esc(DATA.site.title)}"></label>
         <label>السطر الفرعي<input data-bind="site.subtitle" value="${esc(DATA.site.subtitle)}"></label>
       </div>
-      <label class="fl" style="margin-top:14px">مراحل العمل الافتراضية لكل فيديو جديد (كل مرحلة في سطر)
-        <textarea data-bind="tpl" rows="8">${esc(DATA.stageTemplate.join('\n'))}</textarea></label>
-      <p class="hint">تغييرها لا يمسّ الفيديوهات الموجودة؛ لتطبيقها على فيديو قائم افتح ✎ ثم «إعادة للمراحل الافتراضية».</p>
     </div>
     <div class="ed-sec">
       <h3>كلمات المرور</h3>
@@ -1056,95 +1037,12 @@ function settingsEd() {
     </div>`;
 }
 
-/* ---------- add dialog ---------- */
-function openAdd(pid, parentId) {
-  const p = findP(pid); if (!p) return;
-  const par = parentId ? locate(p, parentId)?.node : null;
-  UI.modal = { type: 'add', pid, parentId: par ? par.id : null };
-  const d = $('#dlg');
-  d.innerHTML = `<form method="dialog" class="modal" style="width:min(640px,94vw)">
-    <div class="m-h"><h3>${par ? `＋ إضافة داخل «${esc(par.name)}»` : `＋ إضافة إلى «${esc(p.name)}»`}</h3><button class="ico" value="close" aria-label="إغلاق">✕</button></div>
-    <label class="fl">الأسماء — كل سطر عنصر مستقل
-      <textarea id="aNames" rows="6" placeholder="${par ? 'مثال:\nالمرحلة الفرعية الأولى\nالمرحلة الفرعية الثانية' : 'مثال:\nالفيديو الأول\nالفيديو الثاني\nالفيديو الثالث'}"></textarea></label>
-    <div class="fl">كيف تُتابَع هذه العناصر؟
-      <label class="opt"><input type="radio" name="aMode" value="tpl" checked><span><b>بمراحل العمل</b><small>${DATA.stageTemplate.map(esc).join(' ← ')}</small></span></label>
-      <label class="opt"><input type="radio" name="aMode" value="none"><span><b>بدون مراحل</b><small>تعلّم العنصر كله: لم يبدأ / جارٍ / تمّ — أو تضيف بداخله عناصر فرعية لاحقًا</small></span></label>
-    </div>
-    ${par && !isGroup(par) && par.stages.length ? `<p class="hint" style="margin:0">«${esc(par.name)}» له مراحل عمل الآن؛ بعد الإضافة تُحسب نسبته من العناصر الفرعية بدلًا منها.</p>` : ''}
-    <div class="m-f"><span class="hint" style="margin:0">مراحل العمل الافتراضية تُعدَّل من الإعدادات.</span><span class="sp"></span><button class="btn ghost" value="close">إلغاء</button><button type="button" class="btn primary" data-act="do-add">إضافة</button></div>
-  </form>`;
-  if (!d.open) d.showModal();
-  setTimeout(() => $('#aNames')?.focus(), 30);
-}
-function doAdd() {
-  const { pid, parentId } = UI.modal || {};
-  const names = ($('#aNames').value || '').split('\n').map(x => x.trim()).filter(Boolean);
-  if (!names.length) { $('#aNames').focus(); return toast('اكتب اسمًا واحدًا على الأقل', 'err'); }
-  const withStages = (document.querySelector('input[name=aMode]:checked') || {}).value !== 'none';
-  const items = names.map(name => ({ id: uid(), name, sids: Array.from({ length: 30 }, uid) }));
-  $('#dlg').close();
-  if (parentId) UI.collapsed.delete(parentId);
-  mutate(d => {
-    const p = d.projects.find(x => x.id === pid); if (!p) return;
-    const target = parentId ? locate(p, parentId)?.node : null;
-    if (parentId && !target) return;
-    const list = target ? (target.children = target.children || []) : p.items;
-    items.forEach(it => { if (!locate(p, it.id)) list.push({ id: it.id, name: it.name, note: '', status: 'todo', stages: withStages ? newStages(d, it.sids) : [], children: [] }); });
-  });
-  renderKeep();
-  toast(`أُضيف ${num(items.length)} ✓`, 'ok');
-}
-
-/* ---------- item editor (dialog) ---------- */
-function openItem(pid, iid) { UI.modal = { type: 'item', pid, iid }; drawModal(); const d = $('#dlg'); if (!d.open) d.showModal(); }
-function drawModal() {
-  const p = findP(UI.modal.pid), l = p && locate(p, UI.modal.iid), i = l && l.node;
-  if (!i) return $('#dlg').close();
-  const ids = `data-pid="${p.id}" data-iid="${i.id}"`;
-  const group = isGroup(i);
-  $('#dlg').innerHTML = `<form method="dialog" class="modal">
-    <div class="m-h"><h3>${esc(pathName(p, i.id))}</h3><button class="ico" value="close" aria-label="إغلاق">✕</button></div>
-    <div class="form-grid">
-      <label>الاسم<input data-bind="i.name" ${ids} value="${esc(i.name)}"></label>
-      <label>ملاحظة تظهر للشيخ (اختياري)<input data-bind="i.note" ${ids} value="${esc(i.note)}" placeholder="مثال: بانتظار تسجيل الصوت"></label>
-    </div>
-    ${group ? `<p class="hint" style="margin:0">بداخله ${num(kids(i).length)} عنصر، ونسبته (${num(P(nodeProgress(i)))}٪) تُحسب منها. أضف أو عدّل العناصر الداخلية من الشجرة.</p>`
-    : `<h4 style="color:var(--navy);margin-top:6px">مراحل العمل</h4>
-    ${!i.stages.length ? `<div class="workrow" style="margin:0"><span class="hint" style="margin:0">بلا مراحل — حالته:</span><select data-bind="i.status" ${ids}>${Object.entries({ todo: 'لم يبدأ', doing: 'جارٍ العمل عليه', done: 'تمّ' }).map(([v, t]) => `<option value="${v}" ${i.status === v ? 'selected' : ''}>${t}</option>`).join('')}</select></div>` : ''}
-    <div class="stage-ed">${i.stages.map((s, k) => `<div class="se-row">
-      <span class="inum">${num(k + 1)}</span>
-      <input data-bind="s.name" ${ids} data-sid="${s.id}" value="${esc(s.name)}" aria-label="اسم المرحلة">
-      <select data-bind="s.status" ${ids} data-sid="${s.id}">${Object.entries(SSTATUS).map(([v, t]) => `<option value="${v}" ${s.status === v ? 'selected' : ''}>${t}</option>`).join('')}</select>
-      <input type="date" data-bind="s.date" ${ids} data-sid="${s.id}" value="${esc(s.date)}" title="تاريخ الإنجاز">
-      <input data-bind="s.note" ${ids} data-sid="${s.id}" value="${esc(s.note)}" placeholder="ملاحظة على المرحلة">
-      <button type="button" class="ico" data-act="smove" ${ids} data-sid="${s.id}" data-d="-1" ${k === 0 ? 'disabled' : ''} title="لأعلى">↑</button>
-      <button type="button" class="ico" data-act="smove" ${ids} data-sid="${s.id}" data-d="1" ${k === i.stages.length - 1 ? 'disabled' : ''} title="لأسفل">↓</button>
-      <button type="button" class="ico danger" data-act="sdel" ${ids} data-sid="${s.id}" title="حذف المرحلة">✕</button>
-    </div>`).join('')}</div>`}
-    <div class="m-f">
-      ${group ? '' : `<button type="button" class="btn ghost" data-act="sadd" ${ids}>+ مرحلة</button>
-      <button type="button" class="btn ghost" data-act="sreset" ${ids}>${i.stages.length ? 'إعادة للمراحل الافتراضية' : 'إضافة المراحل الافتراضية'}</button>`}
-      <span class="sp"></span>
-      <button class="btn primary" value="close">تم</button>
-    </div>
-  </form>`;
-}
-
 /* ---------- mutations (كلها بالمعرّفات لتُعاد على أحدث نسخة) ---------- */
 function addLog(d, p, i, s, m) {
   const key = s ? s.id : i.id;
   d.log = d.log.filter(l => s ? l.sid !== key : !(l.iid === key && !l.sid));
   d.log.unshift({ id: m.logId, date: m.now, pid: p.id, iid: i.id, sid: s ? s.id : '', project: p.name, item: pathName(p, i.id), stage: s ? s.name : '' });
   d.log = d.log.slice(0, 300);
-}
-function setStage(d, pid, iid, sid, st, m) {
-  const { p, i, s } = find(d, pid, iid, sid);
-  if (!s || s.status === st) return;
-  const was = s.status;
-  s.status = st;
-  if (st === 'done') { if (!s.date) s.date = m.day; addLog(d, p, i, s, m); }
-  else if (was === 'done') { s.date = ''; d.log = d.log.filter(l => l.sid !== sid); }
-  if (st === 'doing') p.currentItemId = iid;
 }
 function setNodeStatus(d, pid, iid, st, m) {
   const { p, i } = find(d, pid, iid);
@@ -1165,10 +1063,23 @@ function addProject() {
   const inp = $('#newProject'), name = inp?.value.trim();
   if (!name) { inp?.focus(); return toast('اكتب اسم المشروع أولًا'); }
   const id = uid();
-  UI.adminSel = id;
+  UI.adminSel = id; UI.adminNode = null;
   mutate(d => { if (!d.projects.some(x => x.id === id)) d.projects.push({ id, name, desc: '', unit: '', status: 'queued', currentItemId: null, items: [] }); });
+  render();
+  setTimeout(() => $('#newStage')?.focus(), 60);
+}
+function addStage(pid) {
+  const inp = $('#newStage'), name = inp?.value.trim();
+  if (!name) { inp?.focus(); return toast('اكتب اسم المرحلة أولًا'); }
+  const id = uid(), parent = UI.adminNode;
+  mutate(d => {
+    const p = d.projects.find(x => x.id === pid); if (!p || locate(p, id)) return;
+    const t = parent ? locate(p, parent)?.node : null;
+    if (parent && !t) return;
+    (t ? t.children : p.items).push({ id, name, note: '', status: 'todo', stages: [], children: [] });
+  });
   renderKeep();
-  setTimeout(() => openAdd(id, null), 120);
+  setTimeout(() => $('#newStage')?.focus(), 30);
 }
 
 /* ---------- backup ---------- */
@@ -1237,8 +1148,13 @@ async function onClick(e) {
       if (!confirm('حذف هذا التوجيه؟')) return;
       mutate(d => { d.directives = d.directives.filter(y => y.id !== id); });
       return softRender();
-    case 'goto-admin': UI.adminSel = pid; location.hash = '#/admin'; return;
-    case 'asel': UI.adminSel = id; return renderKeep();
+    case 'goto-admin': {
+      const l = iid && findP(pid) ? locate(findP(pid), iid) : null;
+      UI.adminSel = pid; UI.adminNode = l ? (isGroup(l.node) ? l.node.id : (l.path.length ? l.path[l.path.length - 1].id : null)) : null;
+      location.hash = '#/admin'; return;
+    }
+    case 'asel': UI.adminSel = id; UI.adminNode = null; return render();
+    case 'anode': UI.adminNode = id || null; return render();
     case 'add-project': return addProject();
     case 'download': return download();
     case 'sec-pw': {
@@ -1261,8 +1177,6 @@ async function onClick(e) {
       el.disabled = false; return;
     }
   }
-  if (a === 'do-add') return doAdd();
-  if (a === 'toggle') { UI.collapsed.has(id) ? UI.collapsed.delete(id) : UI.collapsed.add(id); return renderKeep(); }
   if (!isEditor() || !pid) return;
   const P_ = findP(pid); if (!P_) return;
   switch (a) {
@@ -1273,45 +1187,24 @@ async function onClick(e) {
       break;
     }
     case 'del-project':
-      if (!confirm(`حذف مشروع «${P_.name}» بكل فيديوهاته نهائيًا؟`)) return;
+      if (!confirm(`حذف مشروع «${P_.name}» بكل مراحله نهائيًا؟`)) return;
       UI.adminSel = null;
       mutate(d => { d.projects = d.projects.filter(x => x.id !== pid); d.log = d.log.filter(l => l.pid !== pid); });
       break;
-    case 'add-kids': return openAdd(pid, iid || null);
-    case 'cycle': {
-      const { s: st0 } = find(DATA, pid, iid, sid); if (!st0) return;
-      const st = NEXT_STATUS[st0.status], m = meta();
-      mutate(d => setStage(d, pid, iid, sid, st, m));
-      break;
-    }
+    case 'add-stage': return addStage(pid);
     case 'cycle-node': {
       const { i: n0 } = find(DATA, pid, iid); if (!n0) return;
       const st = NEXT_STATUS[n0.status], m = meta();
       mutate(d => setNodeStatus(d, pid, iid, st, m));
       break;
     }
-    case 'set-current': {
-      const val = P_.currentItemId === iid ? null : iid;
-      mutate(d => { const { p } = find(d, pid); if (p) p.currentItemId = val; });
-      break;
-    }
     case 'move': { const dir = +el.dataset.d; mutate(d => { const { l } = find(d, pid, iid); if (l) moveIn(l.list, iid, dir); }); break; }
     case 'del-item': {
       const l0 = locate(P_, iid); if (!l0) return;
       const n = subtreeIds(l0.node).length - 1;
-      if (!confirm(`حذف «${l0.node.name}»${n ? ` وما بداخله (${num(n)} عنصر)` : ''}؟`)) return;
+      if (!confirm(`حذف «${l0.node.name}»${n ? ` ومعها ${num(n)} مرحلة فرعية` : ''}؟`)) return;
       mutate(d => { const { l } = find(d, pid, iid); if (!l) return; const gone = new Set(subtreeIds(l.node)); l.list.splice(l.list.indexOf(l.node), 1); d.log = d.log.filter(x => !gone.has(x.iid)); });
       break;
-    }
-    case 'edit-item': return openItem(pid, iid);
-    case 'sadd': { const nid = uid(); mutate(d => { const { i } = find(d, pid, iid); if (i && !i.stages.some(x => x.id === nid)) i.stages.push({ id: nid, name: 'مرحلة جديدة', status: 'todo', date: '', note: '' }); }); return drawModal(); }
-    case 'sdel': mutate(d => { const { i } = find(d, pid, iid); if (i) i.stages = i.stages.filter(x => x.id !== sid); d.log = d.log.filter(l => l.sid !== sid); }); return drawModal();
-    case 'smove': { const dir = +el.dataset.d; mutate(d => { const { i } = find(d, pid, iid); if (i) moveIn(i.stages, sid, dir); }); return drawModal(); }
-    case 'sreset': {
-      if (!confirm('ستُستبدل مراحل هذا الفيديو بالمراحل الافتراضية وتضيع حالاتها. متابعة؟')) return;
-      const sids = Array.from({ length: 30 }, uid);
-      mutate(d => { const { i } = find(d, pid, iid); if (!i) return; d.log = d.log.filter(l => l.iid !== iid); i.stages = newStages(d, sids); });
-      return drawModal();
     }
     default: return;
   }
@@ -1326,16 +1219,8 @@ function onChange(e) {
   const [kind, field] = b.split('.');
   const val = t.value, { pid, iid, sid } = t.dataset;
   if (kind === 'site') mutate(d => { d.site[field] = val; });
-  else if (kind === 'tpl') { const tpl = val.split('\n').map(x => x.trim()).filter(Boolean); if (tpl.length) mutate(d => { d.stageTemplate = tpl; }); }
   else if (kind === 'p') { mutate(d => { const { p } = find(d, pid); if (p) p[field] = val; }); if (field === 'name') { const sp = $('.aitem.on span'); if (sp) sp.textContent = val; } }
-  else if (kind === 'i') {
-    if (field === 'status') { const m = meta(); mutate(d => setNodeStatus(d, pid, iid, val, m)); return drawModal(); }
-    mutate(d => { const { i } = find(d, pid, iid); if (i) i[field] = val; });
-  }
-  else if (kind === 's') {
-    if (field === 'status') { const m = meta(); mutate(d => setStage(d, pid, iid, sid, val, m)); return drawModal(); }
-    mutate(d => { const { s } = find(d, pid, iid, sid); if (s) s[field] = val; });
-  }
+  else if (kind === 'i') { mutate(d => { const { i } = find(d, pid, iid); if (i) i[field] = val; }); const c = $('.lv-crumbs b'); if (c && t.classList.contains('title-in')) c.textContent = val; }
 }
 
 async function onSubmit(e) {
@@ -1352,6 +1237,7 @@ async function onSubmit(e) {
 
 function onKey(e) {
   if (e.key === 'Enter' && e.target.dataset?.enter === 'add-project') { e.preventDefault(); return addProject(); }
+  if (e.key === 'Enter' && e.target.dataset?.enter === 'add-stage') { e.preventDefault(); return addStage(e.target.dataset.pid); }
   if (!SES || /INPUT|TEXTAREA|SELECT/.test(e.target.tagName) || $('#dlg').open) return;
   if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
     const d = e.key === 'ArrowLeft' ? 1 : -1;  // في الواجهة العربية: الأيسر = التالي
