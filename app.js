@@ -18,7 +18,7 @@ const NEXT_STATUS = { todo: 'doing', doing: 'done', done: 'todo' };
 const PRIO = { normal: { label: 'عادي', cls: 'pr-normal' }, important: { label: 'مهم', cls: 'pr-imp' }, urgent: { label: 'عاجل', cls: 'pr-urg' } };
 const DSTATUS = { new: { label: 'لم يُطَّلع عليه', cls: 'ds-new' }, seen: { label: 'تم الاطلاع', cls: 'ds-seen' }, done: { label: 'تم التنفيذ', cls: 'ds-done' } };
 const ROLE = { editor: 'المحرِّر', sheikh: 'الشيخ' };
-const K_SESSION = 'pt_session_v2', K_SEEN = 'pt_seen_v2';
+const K_SESSION = 'pt_session_v2', K_SEEN = 'pt_seen_v2', K_KEYS = 'pt_keys_v2';
 const DATA_FILE = 'data.enc.json', KEYS_FILE = 'keys.json', DATA_BRANCH = 'data', ITER = 310000;
 
 let DATA = null, SES = null, CK = null, SHA = null;
@@ -132,6 +132,7 @@ async function updateKeys(fn) {
   const keys = JSON.parse(TD.decode(fromB64(j.content)));
   await fn(keys);
   await putFile(KEYS_FILE, SES.branch, JSON.stringify(keys, null, 1), j.sha, 'تحديث مفاتيح الدخول');
+  localStorage.setItem(K_KEYS, JSON.stringify(keys));
 }
 
 /* ---------- progress ---------- */
@@ -390,15 +391,38 @@ function lock(html) {
   $('#view').className = 'view-gate';
   $('#view').innerHTML = html;
 }
+function siteRepo() {
+  const host = location.hostname, seg = location.pathname.split('/').filter(Boolean)[0];
+  const owner = host.endsWith('.github.io') ? host.split('.')[0] : '';
+  return { owner, repo: owner ? (seg && !seg.includes('.') ? seg : `${owner}.github.io`) : '' };
+}
+// مفاتيح الدخول: من الموقع، فإن لم تظهر بعدُ (GitHub ينشر خلال دقيقة) فمن GitHub مباشرة، ثم من نسخة محفوظة على الجهاز
+async function fetchKeys() {
+  let pagesStatus = 0;
+  try {
+    const r = await fetch('keys.json?t=' + Date.now(), { cache: 'no-store' });
+    pagesStatus = r.status;
+    if (r.ok) { const k = await r.json(); localStorage.setItem(K_KEYS, JSON.stringify(k)); return { keys: k }; }
+  } catch { }
+  const { owner, repo } = siteRepo();
+  if (owner) {
+    try {
+      const r = await fetch(`https://api.github.com/repos/${owner}/${repo}/contents/${KEYS_FILE}?t=${Date.now()}`, { cache: 'no-store', headers: { Accept: 'application/vnd.github.raw+json' } });
+      if (r.ok) { const k = await r.json(); localStorage.setItem(K_KEYS, JSON.stringify(k)); return { keys: k }; }
+      if (r.status === 404 && pagesStatus === 404 && !readLS(K_KEYS)) return { none: true };
+    } catch { }
+  } else if (pagesStatus === 404 && !readLS(K_KEYS)) return { none: true };
+  const cached = readLS(K_KEYS);
+  return cached ? { keys: cached } : { error: true };
+}
 async function showGate(msg) {
   lock('<div class="loading">جارٍ التحميل…</div>');
-  let r = null;
-  try { r = await fetch('keys.json?t=' + Date.now(), { cache: 'no-store' }); } catch { }
-  if (!r || (!r.ok && r.status !== 404)) {
+  const got = await fetchKeys();
+  if (got.error) {
     return lock(`<div class="gate"><div class="card gate-card"><div class="gate-mark">${MARK}</div><h1>تعذّر الاتصال</h1><p>تأكد من اتصال الإنترنت ثم أعد المحاولة.</p><button class="btn primary big" onclick="location.reload()">إعادة المحاولة</button></div></div>`);
   }
-  if (r.status === 404) return showSetup();
-  UI.keys = await r.json();
+  if (got.none) return showSetup();
+  UI.keys = got.keys;
   lock(`<div class="gate"><form class="card gate-card" id="loginForm" autocomplete="on">
     <div class="gate-mark">${MARK}</div>
     <h1>${esc(UI.keys.title || 'متابعة المشاريع')}</h1>
@@ -487,6 +511,9 @@ async function doSetup() {
     const info = await api('', {}, ctx);
     if (info.permissions && !info.permissions.push) throw new Error('المفتاح لا يملك صلاحية الكتابة على المستودع');
     const main = info.default_branch || 'main';
+    if (await getSha(KEYS_FILE, main, ctx)) {
+      const e = new Error('الإعداد تم من قبل — لن يُعاد. ادخل بكلمة المرور.'); e.done = true; throw e;
+    }
     step('تجهيز مكان البيانات…');
     await ensureDataBranch(ctx, main);
     const raw = toB64(rnd(32));
@@ -497,7 +524,8 @@ async function doSetup() {
     SHA = await pushData(DATA, await getSha(DATA_FILE, DATA_BRANCH, ctx));
     step('حفظ كلمات المرور…');
     const keys = { v: 2, title: DATA.site.title, vaults: [await makeVault('editor', p1, raw), await makeVault('sheikh', p2, raw)], secret: await seal(CK, secretOf(SES)) };
-    await putFile(KEYS_FILE, main, JSON.stringify(keys, null, 1), await getSha(KEYS_FILE, main, ctx), 'إعداد الدخول', ctx);
+    await putFile(KEYS_FILE, main, JSON.stringify(keys, null, 1), null, 'إعداد الدخول', ctx);
+    localStorage.setItem(K_KEYS, JSON.stringify(keys));
     saveSession(true);
     location.hash = '#/admin';
     await enterApp();
@@ -506,6 +534,7 @@ async function doSetup() {
     SES = null; CK = null; DATA = null;
     btn.disabled = false; step('حفظ وبدء الاستخدام');
     err.textContent = 'تعذّر الإعداد: ' + e.message;
+    if (e.done) { localStorage.removeItem(K_KEYS); setTimeout(() => showGate('الإعداد موجود بالفعل — ادخل بكلمة المرور'), 2500); }
   }
 }
 
@@ -526,8 +555,9 @@ async function enterApp() {
 }
 async function refreshSecret() {
   try {
-    const r = await fetch('keys.json?t=' + Date.now(), { cache: 'no-store' });
-    const sec = await unseal(CK, (await r.json()).secret);
+    const got = await fetchKeys();
+    if (!got.keys) return false;
+    const sec = await unseal(CK, got.keys.secret);
     if (sec.token && sec.token !== SES.token) { Object.assign(SES, sec); updateSession(); return true; }
   } catch { }
   return false;
