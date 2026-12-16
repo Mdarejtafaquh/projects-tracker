@@ -22,7 +22,7 @@ const K_SESSION = 'pt_session_v2', K_SEEN = 'pt_seen_v2', K_KEYS = 'pt_keys_v2';
 const DATA_FILE = 'data.enc.json', KEYS_FILE = 'keys.json', DATA_BRANCH = 'data', ITER = 310000;
 
 let DATA = null, SES = null, CK = null, SHA = null;
-const UI = { pages: {}, drawers: {}, pageCount: {}, hero: 0, filter: 'all', dfilter: 'open', adminSel: null, modal: null, mainKey: null, dirty: false };
+const UI = { pages: {}, drawers: {}, pageCount: {}, hero: 0, filter: 'all', dfilter: 'open', adminSel: null, collapsed: new Set(), modal: null, mainKey: null, dirty: false };
 const SYNC = { pending: [], running: false, error: '' };
 
 /* ---------- helpers ---------- */
@@ -135,45 +135,83 @@ async function updateKeys(fn) {
   localStorage.setItem(K_KEYS, JSON.stringify(keys));
 }
 
-/* ---------- progress ---------- */
-const doneCount = i => i.stages.filter(s => s.status === 'done').length;
-const itemProgress = i => i.stages.length ? doneCount(i) / i.stages.length : 0;
-const itemDelivered = i => i.stages.length > 0 && doneCount(i) === i.stages.length;
+/* ---------- الشجرة: مشروع ← عناصر ← عناصر فرعية (بأي عمق) ← مراحل العمل ---------- */
+const kids = n => n.children || [];
+const isGroup = n => kids(n).length > 0;
+const doneCount = n => n.stages.filter(s => s.status === 'done').length;
+function walk(list, fn, path = []) { for (const n of list) { fn(n, path); walk(kids(n), fn, [...path, n]); } }
+function locate(p, id) {
+  if (!p || !id) return null;
+  let r = null;
+  (function f(list, path) {
+    for (const n of list) {
+      if (n.id === id) { r = { node: n, path, list }; return true; }
+      if (f(kids(n), [...path, n])) return true;
+    }
+    return false;
+  })(p.items, []);
+  return r;
+}
+function leaves(p) { const a = []; walk(p.items, (n, path) => { if (!isGroup(n)) a.push({ n, path }); }); return a; }
+function nodeProgress(n) {
+  if (isGroup(n)) { const c = kids(n); return c.reduce((s, x) => s + nodeProgress(x), 0) / c.length; }
+  if (n.stages.length) return doneCount(n) / n.stages.length;
+  return n.status === 'done' ? 1 : 0;
+}
+const nodeDone = n => nodeProgress(n) >= 0.9999;
+const nodeActive = n => isGroup(n) ? kids(n).some(nodeActive) : (n.stages.some(s => s.status === 'doing') || (!n.stages.length && n.status === 'doing'));
+const nodeStarted = n => nodeProgress(n) > 0 || nodeActive(n);
 function projectProgress(p) {
-  let t = 0, d = 0;
-  p.items.forEach(i => { t += i.stages.length; d += doneCount(i); });
-  return t ? d / t : (p.status === 'done' ? 1 : 0);
+  return p.items.length ? p.items.reduce((s, n) => s + nodeProgress(n), 0) / p.items.length : (p.status === 'done' ? 1 : 0);
 }
-const currentStage = i => i.stages.find(s => s.status === 'doing') || i.stages.find(s => s.status !== 'done') || null;
-function currentItem(p) {
-  return p.items.find(i => i.id === p.currentItemId && !itemDelivered(i))
-    || p.items.find(i => i.stages.some(s => s.status === 'doing'))
-    || p.items.find(i => !itemDelivered(i)) || null;
+function currentLeaf(p) {
+  const L = leaves(p);
+  return L.find(x => x.n.id === p.currentItemId && !nodeDone(x.n))
+    || L.find(x => nodeActive(x.n))
+    || L.find(x => !nodeDone(x.n)) || null;
 }
+const pathOf = (p, id) => { const l = locate(p, id); return l ? [...l.path, l.node] : []; };
+const pathName = (p, id) => pathOf(p, id).map(n => n.name).join(' ‹ ');
+// الخطوة الحالية في عنصر نهائي
+function leafStep(n) {
+  if (n.stages.length) {
+    const s = n.stages.find(s => s.status === 'doing') || n.stages.find(s => s.status !== 'done');
+    return s ? { label: s.name, status: s.status } : null;
+  }
+  return n.status === 'done' ? null : { label: n.status === 'doing' ? 'جارٍ العمل عليه' : 'لم يبدأ', status: n.status };
+}
+const unitOf = p => (p && p.unit) || 'عنصر';
 const findP = id => DATA.projects.find(p => p.id === id);
 const sortedProjects = list => [...list].sort((a, b) => PSTATUS[a.status].rank - PSTATUS[b.status].rank);
 function globalStats() {
-  let t = 0, d = 0, items = 0, itemsDone = 0;
-  DATA.projects.forEach(p => p.items.forEach(i => { t += i.stages.length; d += doneCount(i); items++; if (itemDelivered(i)) itemsDone++; }));
-  return { f: t ? d / t : 0, items, itemsDone };
+  let items = 0, itemsDone = 0, f = 0;
+  DATA.projects.forEach(p => { p.items.forEach(n => { items++; if (nodeDone(n)) itemsDone++; }); });
+  const ps = DATA.projects.filter(p => p.items.length);
+  if (ps.length) f = ps.reduce((s, p) => s + projectProgress(p), 0) / ps.length;
+  return { f, items, itemsDone };
 }
 const openDirs = () => DATA.directives.filter(x => x.status !== 'done');
 const newDirs = () => DATA.directives.filter(x => x.status === 'new');
 
 /* ---------- data ---------- */
+function normNode(i) {
+  return {
+    id: String(i.id || uid()), name: i.name || '', note: i.note || '',
+    status: SSTATUS[i.status] ? i.status : 'todo',
+    stages: (Array.isArray(i.stages) ? i.stages : []).map(s => ({
+      id: String(s.id || uid()), name: s.name || '', status: SSTATUS[s.status] ? s.status : 'todo', date: s.date || '', note: s.note || '',
+    })),
+    children: (Array.isArray(i.children) ? i.children : []).map(normNode),
+  };
+}
 function normalize(d) {
   d = d && typeof d === 'object' ? d : {};
   const site = Object.assign({ title: 'متابعة المشاريع', subtitle: 'لوحة متابعة الأعمال الجارية' }, d.site);
   const stageTemplate = Array.isArray(d.stageTemplate) && d.stageTemplate.length ? d.stageTemplate.map(String) : [...DEFAULT_TEMPLATE];
   const projects = (Array.isArray(d.projects) ? d.projects : []).map(p => ({
-    id: String(p.id || uid()), name: p.name || 'مشروع', desc: p.desc || '',
+    id: String(p.id || uid()), name: p.name || 'مشروع', desc: p.desc || '', unit: p.unit || '',
     status: PSTATUS[p.status] ? p.status : 'queued', currentItemId: p.currentItemId || null,
-    items: (Array.isArray(p.items) ? p.items : []).map(i => ({
-      id: String(i.id || uid()), name: i.name || '', note: i.note || '',
-      stages: (Array.isArray(i.stages) ? i.stages : []).map(s => ({
-        id: String(s.id || uid()), name: s.name || '', status: SSTATUS[s.status] ? s.status : 'todo', date: s.date || '', note: s.note || '',
-      })),
-    })),
+    items: (Array.isArray(p.items) ? p.items : []).map(normNode),
   }));
   const directives = (Array.isArray(d.directives) ? d.directives : []).map(x => ({
     id: String(x.id || uid()), date: x.date || nowIso(), text: x.text || '', priority: PRIO[x.priority] ? x.priority : 'normal',
@@ -186,10 +224,12 @@ function normalize(d) {
 const newStages = (d, ids) => d.stageTemplate.map((name, k) => ({ id: ids[k] || uid(), name, status: 'todo', date: '', note: '' }));
 function find(d, pid, iid, sid) {
   const p = pid ? d.projects.find(x => x.id === pid) : null;
-  const i = p && iid ? p.items.find(x => x.id === iid) : null;
+  const l = p && iid ? locate(p, iid) : null;
+  const i = l ? l.node : null;
   const s = i && sid ? i.stages.find(x => x.id === sid) : null;
-  return { p, i, s };
+  return { p, i, s, l };
 }
+const subtreeIds = n => { const a = [n.id]; walk(kids(n), x => a.push(x.id)); return a; };
 
 /* ---------- sync: كل تعديل يُحفظ فورًا ---------- */
 function mutate(fn) {
@@ -260,18 +300,27 @@ function ring(f, size = 120, sw = 10) {
 const ringBox = (f, size, sw, label, small) => `<div class="ring-wrap">${ring(f, size, sw)}<div class="ring-c ${small ? 'sm' : ''}"><b>${num(P(f))}٪</b>${label ? `<span>${label}</span>` : ''}</div></div>`;
 const pill = s => `<span class="pill ${PSTATUS[s].cls}">${s === 'active' ? '<i class="dot"></i>' : ''}${PSTATUS[s].label}</span>`;
 const bar = f => `<div class="bar"><i style="width:${P(f)}%"></i></div>`;
-function pipeline(i, compact) {
-  if (!i.stages.length) return `<div class="pipe ${compact ? 'compact' : ''}"><span class="seg"></span></div>`;
-  return `<div class="pipe ${compact ? 'compact' : ''}">${i.stages.map(s =>
+function pipeline(n, compact) {
+  const c = compact ? 'compact' : '';
+  if (isGroup(n)) {
+    return `<div class="pipe ${c}">${kids(n).map(x => { const st = nodeDone(x) ? 'done' : nodeStarted(x) ? 'doing' : 'todo';
+      return `<span class="seg ${st}" title="${esc(x.name)} — ${num(P(nodeProgress(x)))}٪">${compact ? '' : `<span>${st === 'done' ? '✓ ' : ''}${esc(x.name)}</span>`}</span>`; }).join('')}</div>`;
+  }
+  if (!n.stages.length) return `<div class="pipe ${c}"><span class="seg ${n.status}">${compact ? '' : `<span>${n.status === 'done' ? '✓ تمّ' : n.status === 'doing' ? 'جارٍ العمل عليه' : 'لم يبدأ'}</span>`}</span></div>`;
+  return `<div class="pipe ${c}">${n.stages.map(s =>
     `<span class="seg ${s.status}" title="${esc(s.name)} — ${SSTATUS[s.status]}${s.date ? ' — ' + fmtDate(s.date) : ''}">${compact ? '' : `<span>${s.status === 'done' ? '✓ ' : ''}${esc(s.name)}</span>`}</span>`).join('')}</div>`;
 }
-function stageLine(i) {
-  if (itemDelivered(i)) return '<span class="stage-tag done">✓ تم التسليم</span>';
-  const s = currentStage(i);
-  if (!s) return '<span class="stage-tag todo">لم تُحدَّد مراحل</span>';
+function stageLine(n) {
+  if (nodeDone(n)) return '<span class="stage-tag done">✓ مكتمل</span>';
+  if (isGroup(n)) {
+    const c = kids(n), d = c.filter(nodeDone).length;
+    return `<span class="stage-tag ${nodeActive(n) ? 'doing' : 'todo'}">${num(d)} من ${num(c.length)} مكتملة</span>`;
+  }
+  const s = leafStep(n);
+  if (!n.stages.length) return `<span class="stage-tag ${n.status}">${s.label}</span>`;
   return s.status === 'doing'
-    ? `<span class="stage-tag doing">الآن: ${esc(s.name)}</span>`
-    : `<span class="stage-tag todo">${doneCount(i) ? 'التالي' : 'لم يبدأ'}: ${esc(s.name)}</span>`;
+    ? `<span class="stage-tag doing">الآن: ${esc(s.label)}</span>`
+    : `<span class="stage-tag todo">${doneCount(n) ? 'التالي' : 'لم يبدأ'}: ${esc(s.label)}</span>`;
 }
 function toast(msg, kind = '') {
   const t = $('#toast'); t.textContent = msg; t.className = 'show ' + kind;
@@ -591,7 +640,7 @@ function viewHome(v) {
     <aside class="side">
       <div class="stats">
         <div class="card tile"><b>${num(ps.length)}</b><span>مشروع<br>${num(act.length)} قيد العمل</span></div>
-        <div class="card tile"><b>${num(st.itemsDone)}<small> / ${num(st.items)}</small></b><span>فيديو<br>تم تسليمه</span></div>
+        <div class="card tile"><b>${num(st.itemsDone)}<small> / ${num(st.items)}</small></b><span>عنصر رئيسي<br>اكتمل</span></div>
         <div class="card tile"><b>${num(P(st.f))}٪</b><span>نسبة الإنجاز<br>في كل المشاريع</span></div>
       </div>
       <div class="card recent">
@@ -604,20 +653,28 @@ function viewHome(v) {
       <div class="paged" id="pg-others"></div>
     </article>
   </section>`;
-  if (hp) paged('hero-items', $('#pg-hero'), hp.items, {
-    minW: 400, h: 40, gap: 8, empty: 'لم تُضَف فيديوهات لهذا المشروع بعد',
-    render: i => `<a class="hrow" href="#/p/${hp.id}/v/${i.id}" title="${esc(i.name)}"><span class="hname">${currentItem(hp) === i ? '<i class="dot"></i>' : ''}${esc(i.name)}</span>${pipeline(i, true)}<span class="hp">${num(P(itemProgress(i)))}٪</span></a>`,
-  });
+  if (hp) {
+    const cl = currentLeaf(hp), top = cl ? (cl.path[0] || cl.n) : null;
+    paged('hero-items', $('#pg-hero'), hp.items, {
+      minW: 400, h: 40, gap: 8, empty: 'لم تُضَف عناصر لهذا المشروع بعد',
+      render: n => `<a class="hrow" href="#/p/${hp.id}/v/${n.id}" title="${esc(n.name)}"><span class="hname">${top === n && hp.status === 'active' ? '<i class="dot"></i>' : ''}${esc(n.name)}</span>${pipeline(n, true)}<span class="hp">${num(P(nodeProgress(n)))}٪</span></a>`,
+    });
+  }
   paged('recent', $('#pg-recent'), DATA.log, { cols: 1, h: 52, gap: 0, empty: 'لم يُسجَّل إنجاز بعد', render: logMini });
   paged('others', $('#pg-others'), ps.filter(p => p !== hp), {
     minW: 220, h: 96, empty: DATA.projects.length ? 'لا مشاريع أخرى' : 'لا مشاريع بعد',
-    render: p => { const f = projectProgress(p); return `<a class="mcard" href="#/p/${p.id}"><div class="mcard-t"><b>${esc(p.name)}</b>${pill(p.status)}</div>${bar(f)}<div class="mcard-f"><span>اكتمل ${num(P(f))}٪</span><span>${num(p.items.length)} فيديو</span></div></a>`; },
+    render: p => { const f = projectProgress(p); return `<a class="mcard" href="#/p/${p.id}"><div class="mcard-t"><b>${esc(p.name)}</b>${pill(p.status)}</div>${bar(f)}<div class="mcard-f"><span>اكتمل ${num(P(f))}٪</span><span>${num(p.items.length)} ${esc(unitOf(p))}</span></div></a>`; },
   });
   UI.mainKey = 'others';
 }
+function nowLine(p) {
+  const cl = currentLeaf(p); if (!cl) return '';
+  const s = leafStep(cl.n);
+  return `<div class="now"><span class="now-l">العمل الآن على:</span><b>${esc(pathName(p, cl.n.id))}</b>${s && cl.n.stages.length ? `<span class="arrow">←</span><span class="stage-tag ${s.status === 'doing' ? 'doing' : 'todo'}">${esc(s.label)}</span>` : ''}</div>`;
+}
 function heroHTML(p, act) {
-  const f = projectProgress(p), ci = currentItem(p), cs = ci && currentStage(ci);
-  const delivered = p.items.filter(itemDelivered).length;
+  const f = projectProgress(p);
+  const delivered = p.items.filter(nodeDone).length;
   return `
   ${act.length > 1 ? `<div class="hero-switch">${act.map((a, k) => `<button data-act="hero" data-i="${k}" class="${a === p ? 'on' : ''}">${esc(a.name)}</button>`).join('')}</div>` : ''}
   <div class="hero-body">
@@ -629,12 +686,12 @@ function heroHTML(p, act) {
       <div class="split">
         <div><b>${num(P(f))}٪</b><span>اكتمل</span></div>
         <div class="rem"><b>${num(100 - P(f))}٪</b><span>متبقٍّ</span></div>
-        <div><b>${num(delivered)} / ${num(p.items.length)}</b><span>فيديو سُلِّم</span></div>
+        <div><b>${num(delivered)} / ${num(p.items.length)}</b><span>${esc(unitOf(p))} مكتمل</span></div>
       </div>
-      ${ci && cs ? `<div class="now"><span class="now-l">العمل الآن على:</span><b>${esc(ci.name)}</b><span class="arrow">←</span><span class="stage-tag ${cs.status === 'doing' ? 'doing' : 'todo'}">${esc(cs.name)}</span></div>` : ''}
+      ${nowLine(p)}
     </div>
   </div>
-  <div class="hero-items-h"><h3>فيديوهات المشروع</h3><a class="btn sm" href="#/p/${p.id}">التفاصيل الكاملة ←</a></div>
+  <div class="hero-items-h"><h3>محتوى المشروع</h3><a class="btn sm" href="#/p/${p.id}">التفاصيل الكاملة ←</a></div>
   <div class="paged" id="pg-hero"></div>`;
 }
 function heroEmpty() {
@@ -645,7 +702,7 @@ function heroEmpty() {
     ${none && isEditor() ? '<a class="btn primary" href="#/admin">إدارة المشاريع ←</a>' : ''}
   </div>`;
 }
-const logMini = l => `<div class="lmini"><span class="ck">✓</span><div><b>${esc(l.stage)} — ${esc(l.item)}</b><small>${esc(l.project)} · ${ago(l.date)}</small></div></div>`;
+const logMini = l => `<div class="lmini"><span class="ck">✓</span><div><b>${l.stage ? `${esc(l.stage)} — ${esc(l.item)}` : `اكتمل: ${esc(l.item)}`}</b><small>${esc(l.project)} · ${ago(l.date)}</small></div></div>`;
 
 function viewProjects(v) {
   const f = UI.filter;
@@ -661,13 +718,13 @@ function viewProjects(v) {
   UI.mainKey = 'projects-' + f;
 }
 function projectCard(p) {
-  const f = projectProgress(p), ci = currentItem(p), cs = ci && currentStage(ci);
-  const delivered = p.items.filter(itemDelivered).length;
-  const now = p.status === 'done' || (p.items.length && delivered === p.items.length)
-    ? 'تم تسليم كل الفيديوهات'
-    : ci && cs ? `${p.status === 'active' ? 'الآن' : 'متوقف عند'}: <b>${esc(ci.name)}</b> ← ${esc(cs.name)}` : 'لم تُضَف فيديوهات بعد';
+  const f = projectProgress(p), cl = currentLeaf(p);
+  const delivered = p.items.filter(nodeDone).length;
+  const s = cl && leafStep(cl.n);
+  const now = p.items.length && delivered === p.items.length ? 'اكتمل المشروع كله'
+    : cl ? `${p.status === 'active' ? 'الآن' : 'متوقف عند'}: <b>${esc(pathName(p, cl.n.id))}</b>${s && cl.n.stages.length ? ' ← ' + esc(s.label) : ''}` : 'لم يُضَف محتوى بعد';
   return `<a class="card pcard" href="#/p/${p.id}">
-    <div class="pc-head">${pill(p.status)}<span class="pc-count">${num(delivered)} من ${num(p.items.length)} فيديو سُلِّم</span></div>
+    <div class="pc-head">${pill(p.status)}<span class="pc-count">${num(delivered)} من ${num(p.items.length)} ${esc(unitOf(p))} مكتمل</span></div>
     <h3>${esc(p.name)}</h3>
     ${p.desc ? `<p class="desc">${esc(p.desc)}</p>` : '<p class="desc">&nbsp;</p>'}
     ${bar(f)}
@@ -677,16 +734,40 @@ function projectCard(p) {
 }
 function actionsFor(pid, iid) {
   if (isEditor()) return `<button class="btn sm" data-act="goto-admin" data-pid="${pid}">✎ تعديل في الإدارة</button>`;
-  return `<button class="btn sm" data-act="compose" data-pid="${pid}" ${iid ? `data-iid="${iid}"` : ''}>✉ توجيه بخصوص ${iid ? 'هذا الفيديو' : 'هذا المشروع'}</button>
+  return `<button class="btn sm" data-act="compose" data-pid="${pid}" ${iid ? `data-iid="${iid}"` : ''}>✉ توجيه بخصوص هذا</button>
     <button class="btn sm primary" data-act="compose" data-pid="${pid}" ${iid ? `data-iid="${iid}"` : ''} data-focus="1">⚑ اطلب العمل عليه الآن</button>`;
 }
+// صفوف قائمة من العناصر (للمشروع أو لعنصر فيه عناصر فرعية)
+function nodeRows(key, el, p, list) {
+  const cl = currentLeaf(p), curIds = cl ? new Set([...cl.path, cl.n].map(n => n.id)) : new Set();
+  paged(key, el, list, {
+    cols: 1, h: innerWidth <= 860 ? 92 : 78, gap: 10, empty: 'لم يُضَف محتوى هنا بعد',
+    render: (n, k) => {
+      const cur = curIds.has(n.id);
+      return `<a class="irow ${cur ? 'cur' : ''}" href="#/p/${p.id}/v/${n.id}">
+        <span class="inum">${num(k + 1)}</span>
+        <div class="iname"><b title="${esc(n.name)}">${isGroup(n) ? '<i class="fold">▤</i>' : ''}${esc(n.name)}</b><div>${stageLine(n)}${cur && p.status === 'active' ? '<span class="pill live sm"><i class="dot"></i>جارٍ</span>' : ''}</div></div>
+        ${pipeline(n)}
+        <div class="ipct"><b>${num(P(nodeProgress(n)))}٪</b>${bar(nodeProgress(n))}</div>
+      </a>`;
+    },
+  });
+}
+function countsBox(list) {
+  const done = list.filter(nodeDone).length, prog = list.filter(n => !nodeDone(n) && nodeStarted(n)).length;
+  return `<div class="ph-stats">
+    <div class="ms"><b>${num(list.length)}</b><span>العدد</span></div>
+    <div class="ms"><b>${num(done)}</b><span>مكتمل</span></div>
+    <div class="ms"><b>${num(prog)}</b><span>قيد العمل</span></div>
+    <div class="ms"><b>${num(list.length - done - prog)}</b><span>لم يبدأ</span></div>
+  </div>`;
+}
+const legendHTML = '<div class="legend"><span><i class="l-done"></i>تمّت</span><span><i class="l-doing"></i>جارية الآن</span><span><i class="l-todo"></i>لم تبدأ</span><span class="sp"></span><span>اضغط على أي عنصر لفتح تفاصيله</span></div>';
 
 function viewProject(v, r) {
   const p = findP(r.pid);
   if (!p) return notFound(v);
-  const f = projectProgress(p), ci = currentItem(p);
-  const delivered = p.items.filter(itemDelivered).length;
-  const inprog = p.items.filter(i => !itemDelivered(i) && doneCount(i) + i.stages.filter(s => s.status === 'doing').length > 0).length;
+  const f = projectProgress(p);
   v.innerHTML = `<div class="crumbs"><a href="#/projects">المشاريع</a><span>‹</span><b>${esc(p.name)}</b><span class="sp"></span>${actionsFor(p.id)}</div>
     <section class="card phead">
       ${ringBox(f, 108, 10, '', true)}
@@ -696,40 +777,47 @@ function viewProject(v, r) {
         <div class="ph-bar"><div class="bar big"><i style="width:${P(f)}%"></i></div>
           <div class="ph-legend"><span>اكتمل <b>${num(P(f))}٪</b></span><span class="rem">متبقٍّ <b>${num(100 - P(f))}٪</b></span></div></div>
       </div>
-      <div class="ph-stats">
-        <div class="ms"><b>${num(p.items.length)}</b><span>عدد الفيديوهات</span></div>
-        <div class="ms"><b>${num(delivered)}</b><span>تم تسليمه</span></div>
-        <div class="ms"><b>${num(inprog)}</b><span>قيد العمل</span></div>
-        <div class="ms"><b>${num(p.items.length - delivered - inprog)}</b><span>لم يبدأ</span></div>
-      </div>
+      ${countsBox(p.items)}
     </section>
-    <div class="legend"><span><i class="l-done"></i>تمّت</span><span><i class="l-doing"></i>جارية الآن</span><span><i class="l-todo"></i>لم تبدأ</span><span class="sp"></span><span>اضغط على أي فيديو لرؤية مراحله بالتفصيل</span></div>
+    ${legendHTML}
     <div class="paged grow" id="pg-items"></div>`;
-  paged('items-' + p.id, $('#pg-items'), p.items, {
-    cols: 1, h: innerWidth <= 860 ? 92 : 78, gap: 10, empty: 'لم تُضَف فيديوهات لهذا المشروع بعد',
-    render: (i, k) => {
-      const cur = ci === i;
-      return `<a class="irow ${cur ? 'cur' : ''}" href="#/p/${p.id}/v/${i.id}">
-        <span class="inum">${num(k + 1)}</span>
-        <div class="iname"><b title="${esc(i.name)}">${esc(i.name)}</b><div>${stageLine(i)}${cur && p.status === 'active' ? '<span class="pill live sm"><i class="dot"></i>جارٍ</span>' : ''}</div></div>
-        ${pipeline(i)}
-        <div class="ipct"><b>${num(P(itemProgress(i)))}٪</b>${bar(itemProgress(i))}</div>
-      </a>`;
-    },
-  });
+  nodeRows('items-' + p.id, $('#pg-items'), p, p.items);
   UI.mainKey = 'items-' + p.id;
 }
 
+function crumbsFor(p, l, extra) {
+  return `<div class="crumbs"><a href="#/projects">المشاريع</a><span>‹</span><a href="#/p/${p.id}">${esc(p.name)}</a>${l.path.map(a => `<span>‹</span><a href="#/p/${p.id}/v/${a.id}">${esc(a.name)}</a>`).join('')}<span>‹</span><b>${esc(l.node.name)}</b><span class="sp"></span>${extra}</div>`;
+}
 function viewItem(v, r) {
-  const p = findP(r.pid), it = p && p.items.find(i => i.id === r.iid);
-  if (!it) return notFound(v);
-  const k = p.items.indexOf(it), prev = p.items[k - 1], next = p.items[k + 1];
-  const f = itemProgress(it), cs = currentStage(it);
-  const line = itemDelivered(it) ? 'اكتملت كل المراحل وتم التسليم.'
-    : !cs ? 'لم تُحدَّد مراحل لهذا الفيديو بعد.'
-    : cs.status === 'doing' ? `جارٍ الآن: ${esc(cs.name)} — أُنجزت ${num(doneCount(it))} من ${num(it.stages.length)} مراحل.`
-    : `${doneCount(it) ? 'المرحلة التالية' : 'لم يبدأ العمل بعد — أول مرحلة'}: ${esc(cs.name)}`;
-  v.innerHTML = `<div class="crumbs"><a href="#/projects">المشاريع</a><span>‹</span><a href="#/p/${p.id}">${esc(p.name)}</a><span>‹</span><b>${esc(it.name)}</b><span class="sp"></span>${actionsFor(p.id, it.id)}</div>
+  const p = findP(r.pid), l = p && locate(p, r.iid);
+  if (!l) return notFound(v);
+  const it = l.node, k = l.list.indexOf(it), prev = l.list[k - 1], next = l.list[k + 1];
+  const f = nodeProgress(it);
+  const nav = `<div class="inav">
+      ${prev ? `<a class="btn ghost" href="#/p/${p.id}/v/${prev.id}" title="${esc(prev.name)}">→ <span>${esc(prev.name)}</span></a>` : ''}
+      ${next ? `<a class="btn ghost" href="#/p/${p.id}/v/${next.id}" title="${esc(next.name)}"><span>${esc(next.name)}</span> ←</a>` : ''}
+    </div>`;
+  UI.itemNav = { prev: prev && `#/p/${p.id}/v/${prev.id}`, next: next && `#/p/${p.id}/v/${next.id}` };
+  if (isGroup(it)) {
+    v.innerHTML = `${crumbsFor(p, l, actionsFor(p.id, it.id))}
+      <section class="card ihead">
+        ${ringBox(f, 108, 10, '', true)}
+        <div class="ph-info"><h2>${esc(it.name)}</h2><p class="desc">${stageLine(it)}</p>${it.note ? `<div class="note">${esc(it.note)}</div>` : ''}</div>
+        ${countsBox(kids(it))}
+        ${nav}
+      </section>
+      ${legendHTML}
+      <div class="paged grow" id="pg-kids"></div>`;
+    nodeRows('kids-' + it.id, $('#pg-kids'), p, kids(it));
+    UI.mainKey = 'kids-' + it.id;
+    return;
+  }
+  const s = leafStep(it);
+  const line = nodeDone(it) ? 'اكتمل بحمد الله.'
+    : !it.stages.length ? (it.status === 'doing' ? 'جارٍ العمل عليه الآن.' : 'لم يبدأ العمل عليه بعد.')
+    : s.status === 'doing' ? `جارٍ الآن: ${esc(s.label)} — أُنجزت ${num(doneCount(it))} من ${num(it.stages.length)} مراحل.`
+    : `${doneCount(it) ? 'المرحلة التالية' : 'لم يبدأ العمل بعد — أول مرحلة'}: ${esc(s.label)}`;
+  v.innerHTML = `${crumbsFor(p, l, actionsFor(p.id, it.id))}
     <section class="card ihead">
       ${ringBox(f, 108, 10, '', true)}
       <div class="ph-info">
@@ -737,33 +825,28 @@ function viewItem(v, r) {
         <p class="desc">${line}</p>
         ${it.note ? `<div class="note">${esc(it.note)}</div>` : ''}
       </div>
-      <div class="inav">
-        ${prev ? `<a class="btn ghost" href="#/p/${p.id}/v/${prev.id}" title="${esc(prev.name)}">→ <span>${esc(prev.name)}</span></a>` : ''}
-        ${next ? `<a class="btn ghost" href="#/p/${p.id}/v/${next.id}" title="${esc(next.name)}"><span>${esc(next.name)}</span> ←</a>` : ''}
-        <a class="btn ghost" href="#/p/${p.id}">كل فيديوهات المشروع</a>
-      </div>
+      ${nav}
     </section>
     <section class="card steps-card">
-      <h3>مراحل العمل</h3>
+      <h3>${it.stages.length ? 'مراحل العمل' : 'الحالة'}</h3>
       ${it.stages.length ? `<ol class="steps" style="--n:${it.stages.length}">${it.stages.map((s, n) => `<li class="step ${s.status}">
         <div class="sc">${s.status === 'done' ? '✓' : num(n + 1)}</div>
         <b>${esc(s.name)}</b>
         <span class="ss">${SSTATUS[s.status]}</span>
         ${s.date ? `<time>${fmtDate(s.date)}</time>` : ''}
         ${s.note ? `<p title="${esc(s.note)}">${esc(s.note)}</p>` : ''}
-      </li>`).join('')}</ol>` : '<div class="empty">لا مراحل</div>'}
+      </li>`).join('')}</ol>` : `<div class="solo ${it.status}"><div class="sc">${it.status === 'done' ? '✓' : it.status === 'doing' ? '●' : '…'}</div><b>${it.status === 'done' ? 'تمّ' : it.status === 'doing' ? 'جارٍ العمل عليه' : 'لم يبدأ'}</b></div>`}
     </section>`;
-  UI.itemNav = { prev: prev && `#/p/${p.id}/v/${prev.id}`, next: next && `#/p/${p.id}/v/${next.id}` };
 }
 
 function viewLog(v) {
-  v.innerHTML = `<div class="page-h"><div><h2>سجل الإنجاز</h2><p>كل مرحلة تمّت، الأحدث أولًا · ${num(DATA.log.length)} إنجاز</p></div></div>
+  v.innerHTML = `<div class="page-h"><div><h2>سجل الإنجاز</h2><p>كل ما تمّ، الأحدث أولًا · ${num(DATA.log.length)} إنجاز</p></div></div>
     <div class="paged grow" id="pg-log"></div>`;
   paged('log', $('#pg-log'), DATA.log, {
     cols: 1, h: 58, gap: 8, empty: 'لم يُسجَّل إنجاز بعد',
     render: l => {
-      const p = findP(l.pid), ok = p && p.items.some(i => i.id === l.iid);
-      return `<a class="lrow" ${ok ? `href="#/p/${l.pid}/v/${l.iid}"` : ''}><time>${fmtDate(l.date, true)}</time><span class="ck">✓</span><div>تمّت مرحلة <b>${esc(l.stage)}</b> في <b>${esc(l.item)}</b> <span>— ${esc(l.project)}</span></div></a>`;
+      const p = findP(l.pid), ok = p && locate(p, l.iid);
+      return `<a class="lrow" ${ok ? `href="#/p/${l.pid}/v/${l.iid}"` : ''}><time>${fmtDate(l.date, true)}</time><span class="ck">✓</span><div>${l.stage ? `تمّت مرحلة <b>${esc(l.stage)}</b> في <b>${esc(l.item)}</b>` : `اكتمل <b>${esc(l.item)}</b>`} <span>— ${esc(l.project)}</span></div></a>`;
     },
   });
   UI.mainKey = 'log';
@@ -774,8 +857,8 @@ function notFound(v) {
 
 /* =================== التوجيهات =================== */
 function dirCard(x) {
-  const p = x.pid && findP(x.pid), i = p && x.iid ? p.items.find(y => y.id === x.iid) : null;
-  const ref = p ? `<a class="dc-ref" href="#/p/${p.id}${i ? '/v/' + i.id : ''}">↳ ${esc(p.name)}${i ? ' ‹ ' + esc(i.name) : ''}</a>` : '';
+  const p = x.pid && findP(x.pid), i = p && x.iid ? locate(p, x.iid)?.node : null;
+  const ref = p ? `<a class="dc-ref" href="#/p/${p.id}${i ? '/v/' + i.id : ''}">↳ ${esc(p.name)}${i ? ' ‹ ' + esc(pathName(p, i.id)) : ''}</a>` : '';
   let acts = '';
   if (isEditor()) {
     if (x.kind === 'focus' && x.status !== 'done' && p) acts += `<button class="btn sm primary" data-act="dfocus" data-id="${x.id}">▶ ابدأ العمل عليه</button>`;
@@ -828,7 +911,9 @@ function openCompose(pre = {}) {
 }
 function itemOptions(pid, iid) {
   const p = pid && findP(pid);
-  return `<option value="">— المشروع كله —</option>${p ? p.items.map(i => `<option value="${i.id}" ${iid === i.id ? 'selected' : ''}>${esc(i.name)}</option>`).join('') : ''}`;
+  const opts = [];
+  if (p) walk(p.items, (n, path) => opts.push(`<option value="${n.id}" ${iid === n.id ? 'selected' : ''}>${'\u00a0\u00a0'.repeat(path.length)}${path.length ? '↳ ' : ''}${esc(n.name)}</option>`));
+  return `<option value="">— المشروع كله —</option>${opts.join('')}`;
 }
 function sendDirective() {
   const text = $('#dText').value.trim(), pid = $('#dProj').value || null, iid = $('#dItem').value || null;
@@ -836,7 +921,7 @@ function sendDirective() {
   if (focus && !pid) return toast('اختر المشروع الذي تطلب البدء فيه', 'err');
   if (!text && !focus) return toast('اكتب نص التوجيه أولًا', 'err');
   let t = text;
-  if (focus && !t) { const p = findP(pid), i = iid && p.items.find(x => x.id === iid); t = `اعمل على «${i ? i.name : p.name}» الآن.`; }
+  if (focus && !t) { const p = findP(pid); t = `اعمل على «${iid ? pathName(p, iid) : p.name}» الآن.`; }
   const x = { id: uid(), date: nowIso(), text: t, priority, kind: focus ? 'focus' : 'note', pid, iid, status: 'new', reply: '', replyDate: '', doneDate: '' };
   $('#dlg').close();
   mutate(d => { if (!d.directives.some(y => y.id === x.id)) d.directives.unshift({ ...x }); });
@@ -889,7 +974,11 @@ function projectEd(p) {
       <input class="title-in" data-bind="p.name" data-pid="${p.id}" value="${esc(p.name)}" aria-label="اسم المشروع">
       <button class="btn ghost danger sm" data-act="del-project" data-pid="${p.id}">حذف المشروع</button>
     </div>
-    <textarea class="ed-desc" rows="2" data-bind="p.desc" data-pid="${p.id}" placeholder="وصف مختصر يظهر للشيخ (اختياري)">${esc(p.desc)}</textarea>
+    <div class="form-grid ed-meta">
+      <label>وصف مختصر يظهر للشيخ (اختياري)<input data-bind="p.desc" data-pid="${p.id}" value="${esc(p.desc)}"></label>
+      <label>اسم العنصر الرئيسي في هذا المشروع<input data-bind="p.unit" data-pid="${p.id}" value="${esc(p.unit)}" placeholder="مثل: فيديو، مرحلة، درس، باب" list="unitList"></label>
+      <datalist id="unitList"><option value="فيديو"><option value="مرحلة"><option value="درس"><option value="باب"><option value="مجلس"><option value="حلقة"></datalist>
+    </div>
     <div class="workrow">
       <div class="seg-status">${Object.entries(PSTATUS).map(([k, s]) => `<button class="${p.status === k ? 'on ' + s.cls : ''}" data-act="pstatus" data-pid="${p.id}" data-s="${k}">${s.label}</button>`).join('')}</div>
       ${p.status !== 'active' ? `<button class="btn primary" data-act="pstatus" data-pid="${p.id}" data-s="active">▶ أعمل عليه الآن</button>` : '<span class="pill live"><i class="dot"></i>يظهر في الرئيسية كمشروع جارٍ</span>'}
@@ -897,32 +986,43 @@ function projectEd(p) {
     </div>
     ${dirs.length ? `<div class="ed-dirs"><h4>📩 توجيهات الشيخ على هذا المشروع</h4>${dirs.map(x => `<div class="ed-dir ${x.priority}"><span class="pill ${PRIO[x.priority].cls}">${PRIO[x.priority].label}</span><span class="t">${esc(x.text)}</span><a href="#/inbox" class="hint" style="margin:0">في صندوق التوجيهات ←</a></div>`).join('')}</div>` : ''}
     <div class="ed-sec">
-      <h4>الفيديوهات / النقاط (${num(p.items.length)})</h4>
-      <p class="hint">اضغط على أي مرحلة لتغيير حالتها: لم تبدأ ← جارية ← تمّت ← لم تبدأ. زر ● يحدد ما تعمل عليه الآن، وزر ✎ لتعديل المراحل والتواريخ والملاحظات.</p>
-      ${p.items.map((i, k) => {
-        const cur = currentItem(p) === i;
-        return `<div class="arow ${cur ? 'cur' : ''}">
-          <div class="ar-top">
-            <span class="inum">${num(k + 1)}</span>
-            <input data-bind="i.name" data-pid="${p.id}" data-iid="${i.id}" value="${esc(i.name)}" aria-label="اسم الفيديو">
-            <span class="pct">${num(P(itemProgress(i)))}٪</span>
-            <button class="ico ${cur ? 'on' : ''}" data-act="set-current" data-pid="${p.id}" data-iid="${i.id}" title="هذا ما أعمل عليه الآن">●</button>
-            <button class="ico" data-act="edit-item" data-pid="${p.id}" data-iid="${i.id}" title="المراحل والتواريخ والملاحظات">✎</button>
-            <button class="ico" data-act="move" data-pid="${p.id}" data-iid="${i.id}" data-d="-1" title="تحريك لأعلى" ${k === 0 ? 'disabled' : ''}>↑</button>
-            <button class="ico" data-act="move" data-pid="${p.id}" data-iid="${i.id}" data-d="1" title="تحريك لأسفل" ${k === p.items.length - 1 ? 'disabled' : ''}>↓</button>
-            <button class="ico danger" data-act="del-item" data-pid="${p.id}" data-iid="${i.id}" title="حذف">✕</button>
-          </div>
-          <div class="chips">${i.stages.map(s => `<button class="chip ${s.status}" data-act="cycle" data-pid="${p.id}" data-iid="${i.id}" data-sid="${s.id}" title="${SSTATUS[s.status]}${s.date ? ' — ' + fmtDate(s.date) : ''}">${s.status === 'done' ? '✓ ' : s.status === 'doing' ? '● ' : ''}${esc(s.name)}</button>`).join('') || '<span class="hint">لا مراحل — أضفها من ✎</span>'}</div>
-        </div>`;
-      }).join('')}
-      <div class="add-items">
-        <textarea id="newItems" rows="2" placeholder="اسم الفيديو الجديد… (لإضافة أكثر من فيديو اكتب كل اسم في سطر)"></textarea>
-        <button class="btn primary" data-act="add-items" data-pid="${p.id}">إضافة</button>
+      <div class="tree-h"><h4>محتوى المشروع</h4><button class="btn primary" data-act="add-kids" data-pid="${p.id}">＋ إضافة ${esc(unitOf(p))}</button></div>
+      <div class="howbox">
+        <b>كيف أرتّب المشروع؟</b>
+        <span><b>＋</b> بجوار أي عنصر يضيف بداخله عناصر فرعية (مرحلة كبيرة ← مراحل فرعية ← …) بلا حدّ.</span>
+        <span>العنصر الذي ليس بداخله شيء: إمّا له <b>مراحل عمل</b> تضغط عليها (لم تبدأ ← جارية ← تمّت)، أو تعلّمه كله <b>تمّ</b> بضغطة.</span>
+        <span>النسبة تُحسب تلقائيًا من الأسفل إلى الأعلى. <b>●</b> = ما تعمل عليه الآن، <b>✎</b> = تعديل المراحل والملاحظات.</span>
       </div>
-      <p class="hint">كل فيديو جديد يأخذ المراحل الافتراضية من الإعدادات، ويمكن تعديل مراحل أي فيديو وحده.</p>
+      ${p.items.length ? `<div class="tree">${treeRows(p, p.items, '', 0)}</div>` : `<div class="empty" style="height:auto;margin-top:10px">المشروع فارغ — اضغط «＋ إضافة ${esc(unitOf(p))}» لتضيف أول عناصره</div>`}
     </div>`;
 }
-
+function treeRows(p, list, prefix, depth) {
+  const cl = currentLeaf(p);
+  return list.map((n, k) => {
+    const no = prefix ? `${prefix}.${num(k + 1)}` : num(k + 1);
+    const group = isGroup(n), closed = UI.collapsed.has(n.id), cur = cl && cl.n === n;
+    const ids = `data-pid="${p.id}" data-iid="${n.id}"`;
+    let body;
+    if (group) body = closed ? `<div class="hint grp-sum">${stageLine(n)} · ${num(kids(n).length)} عنصر بداخله (مطويّ)</div>` : `<div class="kids">${treeRows(p, kids(n), no, depth + 1)}</div>`;
+    else if (n.stages.length) body = `<div class="chips">${n.stages.map(s => `<button class="chip ${s.status}" data-act="cycle" ${ids} data-sid="${s.id}" title="${SSTATUS[s.status]}${s.date ? ' — ' + fmtDate(s.date) : ''}">${s.status === 'done' ? '✓ ' : s.status === 'doing' ? '● ' : ''}${esc(s.name)}</button>`).join('')}</div>`;
+    else body = `<div class="chips"><button class="chip ${n.status}" data-act="cycle-node" ${ids}>${n.status === 'done' ? '✓ تمّ' : n.status === 'doing' ? '● جارٍ العمل عليه' : 'لم يبدأ — اضغط للتغيير'}</button><span class="hint" style="margin:0">بلا مراحل عمل (أضفها من ✎ إن أردت)</span></div>`;
+    return `<div class="arow ${cur ? 'cur' : ''} ${group ? 'grp' : ''} d${Math.min(depth, 3)}">
+      <div class="ar-top">
+        ${group ? `<button class="ico tog" data-act="toggle" data-id="${n.id}" title="${closed ? 'فتح' : 'طيّ'}">${closed ? '◂' : '▾'}</button>` : ''}
+        <span class="inum">${no}</span>
+        <input data-bind="i.name" ${ids} value="${esc(n.name)}" aria-label="الاسم">
+        <span class="pct">${num(P(nodeProgress(n)))}٪</span>
+        ${group ? '' : `<button class="ico ${cur ? 'on' : ''}" data-act="set-current" ${ids} title="هذا ما أعمل عليه الآن">●</button>`}
+        <button class="ico add" data-act="add-kids" ${ids} title="إضافة عناصر فرعية داخل «${esc(n.name)}»">＋</button>
+        <button class="ico" data-act="edit-item" ${ids} title="تعديل: المراحل والملاحظات">✎</button>
+        <button class="ico" data-act="move" ${ids} data-d="-1" title="تحريك لأعلى" ${k === 0 ? 'disabled' : ''}>↑</button>
+        <button class="ico" data-act="move" ${ids} data-d="1" title="تحريك لأسفل" ${k === list.length - 1 ? 'disabled' : ''}>↓</button>
+        <button class="ico danger" data-act="del-item" ${ids} title="حذف">✕</button>
+      </div>
+      ${body}
+    </div>`;
+  }).join('');
+}
 function settingsEd() {
   const pwBox = (role, title) => `<div class="secbox"><h4>${title}</h4>
     <div class="form-grid"><input type="password" id="pw-${role}-1" placeholder="كلمة المرور الجديدة" autocomplete="new-password"><input type="password" id="pw-${role}-2" placeholder="تأكيدها" autocomplete="new-password"></div>
@@ -956,32 +1056,74 @@ function settingsEd() {
     </div>`;
 }
 
+/* ---------- add dialog ---------- */
+function openAdd(pid, parentId) {
+  const p = findP(pid); if (!p) return;
+  const par = parentId ? locate(p, parentId)?.node : null;
+  UI.modal = { type: 'add', pid, parentId: par ? par.id : null };
+  const d = $('#dlg');
+  d.innerHTML = `<form method="dialog" class="modal" style="width:min(640px,94vw)">
+    <div class="m-h"><h3>${par ? `＋ إضافة داخل «${esc(par.name)}»` : `＋ إضافة إلى «${esc(p.name)}»`}</h3><button class="ico" value="close" aria-label="إغلاق">✕</button></div>
+    <label class="fl">الأسماء — كل سطر عنصر مستقل
+      <textarea id="aNames" rows="6" placeholder="${par ? 'مثال:\nالمرحلة الفرعية الأولى\nالمرحلة الفرعية الثانية' : 'مثال:\nالفيديو الأول\nالفيديو الثاني\nالفيديو الثالث'}"></textarea></label>
+    <div class="fl">كيف تُتابَع هذه العناصر؟
+      <label class="opt"><input type="radio" name="aMode" value="tpl" checked><span><b>بمراحل العمل</b><small>${DATA.stageTemplate.map(esc).join(' ← ')}</small></span></label>
+      <label class="opt"><input type="radio" name="aMode" value="none"><span><b>بدون مراحل</b><small>تعلّم العنصر كله: لم يبدأ / جارٍ / تمّ — أو تضيف بداخله عناصر فرعية لاحقًا</small></span></label>
+    </div>
+    ${par && !isGroup(par) && par.stages.length ? `<p class="hint" style="margin:0">«${esc(par.name)}» له مراحل عمل الآن؛ بعد الإضافة تُحسب نسبته من العناصر الفرعية بدلًا منها.</p>` : ''}
+    <div class="m-f"><span class="hint" style="margin:0">مراحل العمل الافتراضية تُعدَّل من الإعدادات.</span><span class="sp"></span><button class="btn ghost" value="close">إلغاء</button><button type="button" class="btn primary" data-act="do-add">إضافة</button></div>
+  </form>`;
+  if (!d.open) d.showModal();
+  setTimeout(() => $('#aNames')?.focus(), 30);
+}
+function doAdd() {
+  const { pid, parentId } = UI.modal || {};
+  const names = ($('#aNames').value || '').split('\n').map(x => x.trim()).filter(Boolean);
+  if (!names.length) { $('#aNames').focus(); return toast('اكتب اسمًا واحدًا على الأقل', 'err'); }
+  const withStages = (document.querySelector('input[name=aMode]:checked') || {}).value !== 'none';
+  const items = names.map(name => ({ id: uid(), name, sids: Array.from({ length: 30 }, uid) }));
+  $('#dlg').close();
+  if (parentId) UI.collapsed.delete(parentId);
+  mutate(d => {
+    const p = d.projects.find(x => x.id === pid); if (!p) return;
+    const target = parentId ? locate(p, parentId)?.node : null;
+    if (parentId && !target) return;
+    const list = target ? (target.children = target.children || []) : p.items;
+    items.forEach(it => { if (!locate(p, it.id)) list.push({ id: it.id, name: it.name, note: '', status: 'todo', stages: withStages ? newStages(d, it.sids) : [], children: [] }); });
+  });
+  renderKeep();
+  toast(`أُضيف ${num(items.length)} ✓`, 'ok');
+}
+
 /* ---------- item editor (dialog) ---------- */
 function openItem(pid, iid) { UI.modal = { type: 'item', pid, iid }; drawModal(); const d = $('#dlg'); if (!d.open) d.showModal(); }
 function drawModal() {
-  const p = findP(UI.modal.pid), i = p && p.items.find(x => x.id === UI.modal.iid);
+  const p = findP(UI.modal.pid), l = p && locate(p, UI.modal.iid), i = l && l.node;
   if (!i) return $('#dlg').close();
   const ids = `data-pid="${p.id}" data-iid="${i.id}"`;
+  const group = isGroup(i);
   $('#dlg').innerHTML = `<form method="dialog" class="modal">
-    <div class="m-h"><h3>${esc(p.name)} ‹ ${esc(i.name)}</h3><button class="ico" value="close" aria-label="إغلاق">✕</button></div>
+    <div class="m-h"><h3>${esc(pathName(p, i.id))}</h3><button class="ico" value="close" aria-label="إغلاق">✕</button></div>
     <div class="form-grid">
-      <label>اسم الفيديو<input data-bind="i.name" ${ids} value="${esc(i.name)}"></label>
+      <label>الاسم<input data-bind="i.name" ${ids} value="${esc(i.name)}"></label>
       <label>ملاحظة تظهر للشيخ (اختياري)<input data-bind="i.note" ${ids} value="${esc(i.note)}" placeholder="مثال: بانتظار تسجيل الصوت"></label>
     </div>
-    <h4 style="color:var(--navy);margin-top:6px">المراحل</h4>
+    ${group ? `<p class="hint" style="margin:0">بداخله ${num(kids(i).length)} عنصر، ونسبته (${num(P(nodeProgress(i)))}٪) تُحسب منها. أضف أو عدّل العناصر الداخلية من الشجرة.</p>`
+    : `<h4 style="color:var(--navy);margin-top:6px">مراحل العمل</h4>
+    ${!i.stages.length ? `<div class="workrow" style="margin:0"><span class="hint" style="margin:0">بلا مراحل — حالته:</span><select data-bind="i.status" ${ids}>${Object.entries({ todo: 'لم يبدأ', doing: 'جارٍ العمل عليه', done: 'تمّ' }).map(([v, t]) => `<option value="${v}" ${i.status === v ? 'selected' : ''}>${t}</option>`).join('')}</select></div>` : ''}
     <div class="stage-ed">${i.stages.map((s, k) => `<div class="se-row">
       <span class="inum">${num(k + 1)}</span>
       <input data-bind="s.name" ${ids} data-sid="${s.id}" value="${esc(s.name)}" aria-label="اسم المرحلة">
-      <select data-bind="s.status" ${ids} data-sid="${s.id}">${Object.entries(SSTATUS).map(([v, l]) => `<option value="${v}" ${s.status === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
+      <select data-bind="s.status" ${ids} data-sid="${s.id}">${Object.entries(SSTATUS).map(([v, t]) => `<option value="${v}" ${s.status === v ? 'selected' : ''}>${t}</option>`).join('')}</select>
       <input type="date" data-bind="s.date" ${ids} data-sid="${s.id}" value="${esc(s.date)}" title="تاريخ الإنجاز">
       <input data-bind="s.note" ${ids} data-sid="${s.id}" value="${esc(s.note)}" placeholder="ملاحظة على المرحلة">
       <button type="button" class="ico" data-act="smove" ${ids} data-sid="${s.id}" data-d="-1" ${k === 0 ? 'disabled' : ''} title="لأعلى">↑</button>
       <button type="button" class="ico" data-act="smove" ${ids} data-sid="${s.id}" data-d="1" ${k === i.stages.length - 1 ? 'disabled' : ''} title="لأسفل">↓</button>
       <button type="button" class="ico danger" data-act="sdel" ${ids} data-sid="${s.id}" title="حذف المرحلة">✕</button>
-    </div>`).join('') || '<p class="hint">لا مراحل.</p>'}</div>
+    </div>`).join('')}</div>`}
     <div class="m-f">
-      <button type="button" class="btn ghost" data-act="sadd" ${ids}>+ مرحلة</button>
-      <button type="button" class="btn ghost" data-act="sreset" ${ids}>إعادة للمراحل الافتراضية</button>
+      ${group ? '' : `<button type="button" class="btn ghost" data-act="sadd" ${ids}>+ مرحلة</button>
+      <button type="button" class="btn ghost" data-act="sreset" ${ids}>${i.stages.length ? 'إعادة للمراحل الافتراضية' : 'إضافة المراحل الافتراضية'}</button>`}
       <span class="sp"></span>
       <button class="btn primary" value="close">تم</button>
     </div>
@@ -989,19 +1131,28 @@ function drawModal() {
 }
 
 /* ---------- mutations (كلها بالمعرّفات لتُعاد على أحدث نسخة) ---------- */
+function addLog(d, p, i, s, m) {
+  const key = s ? s.id : i.id;
+  d.log = d.log.filter(l => s ? l.sid !== key : !(l.iid === key && !l.sid));
+  d.log.unshift({ id: m.logId, date: m.now, pid: p.id, iid: i.id, sid: s ? s.id : '', project: p.name, item: pathName(p, i.id), stage: s ? s.name : '' });
+  d.log = d.log.slice(0, 300);
+}
 function setStage(d, pid, iid, sid, st, m) {
   const { p, i, s } = find(d, pid, iid, sid);
   if (!s || s.status === st) return;
   const was = s.status;
   s.status = st;
-  if (st === 'done') {
-    if (!s.date) s.date = m.day;
-    d.log = d.log.filter(l => l.sid !== sid);
-    d.log.unshift({ id: m.logId, date: m.now, pid, iid, sid, project: p.name, item: i.name, stage: s.name });
-    d.log = d.log.slice(0, 300);
-  } else if (was === 'done') {
-    s.date = ''; d.log = d.log.filter(l => l.sid !== sid);
-  }
+  if (st === 'done') { if (!s.date) s.date = m.day; addLog(d, p, i, s, m); }
+  else if (was === 'done') { s.date = ''; d.log = d.log.filter(l => l.sid !== sid); }
+  if (st === 'doing') p.currentItemId = iid;
+}
+function setNodeStatus(d, pid, iid, st, m) {
+  const { p, i } = find(d, pid, iid);
+  if (!i || i.status === st) return;
+  const was = i.status;
+  i.status = st;
+  if (st === 'done') addLog(d, p, i, null, m);
+  else if (was === 'done') d.log = d.log.filter(l => !(l.iid === iid && !l.sid));
   if (st === 'doing') p.currentItemId = iid;
 }
 const meta = () => ({ logId: uid(), now: nowIso(), day: today() });
@@ -1015,9 +1166,9 @@ function addProject() {
   if (!name) { inp?.focus(); return toast('اكتب اسم المشروع أولًا'); }
   const id = uid();
   UI.adminSel = id;
-  mutate(d => { if (!d.projects.some(x => x.id === id)) d.projects.push({ id, name, desc: '', status: 'queued', currentItemId: null, items: [] }); });
+  mutate(d => { if (!d.projects.some(x => x.id === id)) d.projects.push({ id, name, desc: '', unit: '', status: 'queued', currentItemId: null, items: [] }); });
   renderKeep();
-  setTimeout(() => $('#newItems')?.focus(), 50);
+  setTimeout(() => openAdd(id, null), 120);
 }
 
 /* ---------- backup ---------- */
@@ -1072,7 +1223,11 @@ async function onClick(e) {
       mutate(d => {
         const y = d.directives.find(z => z.id === id); if (!y) return;
         const p = d.projects.find(q => q.id === y.pid);
-        if (p) { p.status = 'active'; if (y.iid && p.items.some(i => i.id === y.iid)) p.currentItemId = y.iid; }
+        if (p) {
+          p.status = 'active';
+          const l = y.iid && locate(p, y.iid);
+          if (l) { if (!isGroup(l.node)) p.currentItemId = l.node.id; else { let lf = null; walk(kids(l.node), n => { if (!lf && !isGroup(n) && !nodeDone(n)) lf = n; }); if (lf) p.currentItemId = lf.id; } }
+        }
         y.status = 'done'; y.doneDate = when;
       });
       toast('بدأ العمل عليه ✓ — ظهر للشيخ في الرئيسية', 'ok');
@@ -1106,6 +1261,8 @@ async function onClick(e) {
       el.disabled = false; return;
     }
   }
+  if (a === 'do-add') return doAdd();
+  if (a === 'toggle') { UI.collapsed.has(id) ? UI.collapsed.delete(id) : UI.collapsed.add(id); return renderKeep(); }
   if (!isEditor() || !pid) return;
   const P_ = findP(pid); if (!P_) return;
   switch (a) {
@@ -1120,17 +1277,17 @@ async function onClick(e) {
       UI.adminSel = null;
       mutate(d => { d.projects = d.projects.filter(x => x.id !== pid); d.log = d.log.filter(l => l.pid !== pid); });
       break;
-    case 'add-items': {
-      const names = ($('#newItems')?.value || '').split('\n').map(x => x.trim()).filter(Boolean);
-      if (!names.length) { $('#newItems')?.focus(); return toast('اكتب اسم الفيديو أولًا'); }
-      const items = names.map(name => ({ id: uid(), name, sids: Array.from({ length: 30 }, uid) }));
-      mutate(d => { const { p } = find(d, pid); if (!p) return; items.forEach(it => { if (!p.items.some(x => x.id === it.id)) p.items.push({ id: it.id, name: it.name, note: '', stages: newStages(d, it.sids) }); }); });
+    case 'add-kids': return openAdd(pid, iid || null);
+    case 'cycle': {
+      const { s: st0 } = find(DATA, pid, iid, sid); if (!st0) return;
+      const st = NEXT_STATUS[st0.status], m = meta();
+      mutate(d => setStage(d, pid, iid, sid, st, m));
       break;
     }
-    case 'cycle': {
-      const { s } = find(DATA, pid, iid, sid); if (!s) return;
-      const st = NEXT_STATUS[s.status], m = meta();
-      mutate(d => setStage(d, pid, iid, sid, st, m));
+    case 'cycle-node': {
+      const { i: n0 } = find(DATA, pid, iid); if (!n0) return;
+      const st = NEXT_STATUS[n0.status], m = meta();
+      mutate(d => setNodeStatus(d, pid, iid, st, m));
       break;
     }
     case 'set-current': {
@@ -1138,11 +1295,12 @@ async function onClick(e) {
       mutate(d => { const { p } = find(d, pid); if (p) p.currentItemId = val; });
       break;
     }
-    case 'move': { const dir = +el.dataset.d; mutate(d => { const { p } = find(d, pid); if (p) moveIn(p.items, iid, dir); }); break; }
+    case 'move': { const dir = +el.dataset.d; mutate(d => { const { l } = find(d, pid, iid); if (l) moveIn(l.list, iid, dir); }); break; }
     case 'del-item': {
-      const it = P_.items.find(x => x.id === iid);
-      if (!confirm(`حذف «${it?.name}»؟`)) return;
-      mutate(d => { const { p } = find(d, pid); if (p) p.items = p.items.filter(x => x.id !== iid); d.log = d.log.filter(l => l.iid !== iid); });
+      const l0 = locate(P_, iid); if (!l0) return;
+      const n = subtreeIds(l0.node).length - 1;
+      if (!confirm(`حذف «${l0.node.name}»${n ? ` وما بداخله (${num(n)} عنصر)` : ''}؟`)) return;
+      mutate(d => { const { l } = find(d, pid, iid); if (!l) return; const gone = new Set(subtreeIds(l.node)); l.list.splice(l.list.indexOf(l.node), 1); d.log = d.log.filter(x => !gone.has(x.iid)); });
       break;
     }
     case 'edit-item': return openItem(pid, iid);
@@ -1170,7 +1328,10 @@ function onChange(e) {
   if (kind === 'site') mutate(d => { d.site[field] = val; });
   else if (kind === 'tpl') { const tpl = val.split('\n').map(x => x.trim()).filter(Boolean); if (tpl.length) mutate(d => { d.stageTemplate = tpl; }); }
   else if (kind === 'p') { mutate(d => { const { p } = find(d, pid); if (p) p[field] = val; }); if (field === 'name') { const sp = $('.aitem.on span'); if (sp) sp.textContent = val; } }
-  else if (kind === 'i') mutate(d => { const { i } = find(d, pid, iid); if (i) i[field] = val; });
+  else if (kind === 'i') {
+    if (field === 'status') { const m = meta(); mutate(d => setNodeStatus(d, pid, iid, val, m)); return drawModal(); }
+    mutate(d => { const { i } = find(d, pid, iid); if (i) i[field] = val; });
+  }
   else if (kind === 's') {
     if (field === 'status') { const m = meta(); mutate(d => setStage(d, pid, iid, sid, val, m)); return drawModal(); }
     mutate(d => { const { s } = find(d, pid, iid, sid); if (s) s[field] = val; });
