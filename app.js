@@ -1,7 +1,9 @@
 'use strict';
 /* =========================================================
-   لوحة متابعة المشاريع — صفحة ثابتة تعمل على GitHub Pages
-   البيانات في data.json — التحرير من #/admin
+   لوحة متابعة المشاريع — رابط واحد بكلمتَي مرور
+   - المحرِّر: إدارة المشاريع  ·  الشيخ: صفحة المتابعة + التوجيهات
+   - البيانات مشفّرة (AES-GCM) في data.enc.json على فرع data
+   - keys.json: مفتاح البيانات مغلَّف بكل كلمة مرور (PBKDF2)
    ========================================================= */
 
 const DEFAULT_TEMPLATE = ['تصميم الجرافيكس', 'مراجعة الجرافيكس', 'اعتماد الجرافيكس', 'إخراج الفيديو', 'مراجعة الفيديو', 'مراجعة الشيخ', 'التسليم'];
@@ -13,21 +15,28 @@ const PSTATUS = {
 };
 const SSTATUS = { todo: 'لم تبدأ', doing: 'جارية الآن', done: 'تمّت' };
 const NEXT_STATUS = { todo: 'doing', doing: 'done', done: 'todo' };
-const K_DRAFT = 'pt_draft_v1', K_PUB = 'pt_lastpub_v1', K_GH = 'pt_github_v1', K_EDITOR = 'pt_editor_v1';
+const PRIO = { normal: { label: 'عادي', cls: 'pr-normal' }, important: { label: 'مهم', cls: 'pr-imp' }, urgent: { label: 'عاجل', cls: 'pr-urg' } };
+const DSTATUS = { new: { label: 'لم يُطَّلع عليه', cls: 'ds-new' }, seen: { label: 'تم الاطلاع', cls: 'ds-seen' }, done: { label: 'تم التنفيذ', cls: 'ds-done' } };
+const ROLE = { editor: 'المحرِّر', sheikh: 'الشيخ' };
+const K_SESSION = 'pt_session_v2', K_SEEN = 'pt_seen_v2';
+const DATA_FILE = 'data.enc.json', KEYS_FILE = 'keys.json', DATA_BRANCH = 'data', ITER = 310000;
 
-let DATA = null;
-const UI = { pages: {}, drawers: {}, hero: 0, filter: 'all', adminSel: null, modal: null, mainKey: null, busy: false };
+let DATA = null, SES = null, CK = null, SHA = null;
+const UI = { pages: {}, drawers: {}, pageCount: {}, hero: 0, filter: 'all', dfilter: 'open', adminSel: null, modal: null, mainKey: null, dirty: false };
+const SYNC = { pending: [], running: false, error: '' };
 
 /* ---------- helpers ---------- */
 const $ = (s, r = document) => r.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const num = n => Number(n).toLocaleString('ar-EG');
 const P = f => Math.round(f * 100);
-const uid = () => Math.random().toString(36).slice(2, 9);
+const uid = () => Math.random().toString(36).slice(2, 10);
 const today = () => { const d = new Date(); return new Date(d - d.getTimezoneOffset() * 6e4).toISOString().slice(0, 10); };
+const nowIso = () => new Date().toISOString();
 const readLS = k => { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } };
-const hasDraft = () => !!localStorage.getItem(K_DRAFT);
 const debounce = (f, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => f(...a), ms); }; };
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const isEditor = () => SES?.role === 'editor';
 
 function fmtDate(d, long) {
   if (!d) return '';
@@ -37,14 +46,92 @@ function fmtDate(d, long) {
 }
 function ago(d) {
   const x = new Date(d); if (isNaN(x)) return '';
+  const mins = Math.round((Date.now() - x) / 6e4);
+  if (mins < 2) return 'الآن';
+  if (mins < 60) return `منذ ${num(mins)} دقيقة`;
   const a = new Date(); a.setHours(0, 0, 0, 0);
   const b = new Date(x); b.setHours(0, 0, 0, 0);
   const days = Math.round((a - b) / 864e5);
-  if (days <= 0) return 'اليوم';
+  if (days <= 0) return 'اليوم ' + x.toLocaleTimeString('ar-EG', { hour: 'numeric', minute: '2-digit' });
   if (days === 1) return 'أمس';
   if (days === 2) return 'منذ يومين';
   if (days <= 10) return `منذ ${num(days)} أيام`;
   return fmtDate(d);
+}
+
+/* ---------- crypto ---------- */
+const TE = new TextEncoder(), TD = new TextDecoder();
+const toB64 = buf => { const b = new Uint8Array(buf); let s = ''; for (let i = 0; i < b.length; i += 0x8000) s += String.fromCharCode(...b.subarray(i, i + 0x8000)); return btoa(s); };
+const fromB64 = s => Uint8Array.from(atob(String(s).replace(/\s/g, '')), c => c.charCodeAt(0));
+const rnd = n => crypto.getRandomValues(new Uint8Array(n));
+async function kek(pw, salt, iter) {
+  const base = await crypto.subtle.importKey('raw', TE.encode(pw), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey({ name: 'PBKDF2', salt, iterations: iter, hash: 'SHA-256' }, base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+}
+async function seal(key, obj) {
+  const iv = rnd(12);
+  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, TE.encode(JSON.stringify(obj)));
+  return { iv: toB64(iv), ct: toB64(ct) };
+}
+async function unseal(key, box) {
+  const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromB64(box.iv) }, key, fromB64(box.ct));
+  return JSON.parse(TD.decode(pt));
+}
+const importK = raw => crypto.subtle.importKey('raw', fromB64(raw), 'AES-GCM', false, ['encrypt', 'decrypt']);
+async function makeVault(role, pw, rawK) {
+  const salt = rnd(16);
+  const k = await kek(pw, salt, ITER);
+  return { role, salt: toB64(salt), iter: ITER, ...(await seal(k, { role, k: rawK })) };
+}
+const secretOf = s => ({ token: s.token, owner: s.owner, repo: s.repo, branch: s.branch, dataBranch: s.dataBranch });
+
+/* ---------- GitHub API ---------- */
+async function ghError(r) {
+  let m = ''; try { m = (await r.json()).message || ''; } catch { }
+  return ({ 401: 'مفتاح GitHub غير صحيح أو انتهت صلاحيته', 403: 'مفتاح GitHub لا يملك صلاحية الكتابة (Contents: Read and write)', 404: 'المستودع أو الملف غير موجود، أو المفتاح لا يصل إليه', 409: 'تعارض مع نسخة أحدث', 422: 'تعارض مع نسخة أحدث' }[r.status]) || `خطأ ${r.status} ${m}`;
+}
+async function api(path, opt = {}, ctx = SES) {
+  let r;
+  try {
+    r = await fetch(`https://api.github.com/repos/${encodeURIComponent(ctx.owner)}/${encodeURIComponent(ctx.repo)}${path ? '/' + path : ''}`, {
+      method: opt.method || 'GET', body: opt.body, cache: 'no-store',
+      headers: { Authorization: 'Bearer ' + ctx.token, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' },
+    });
+  } catch { const e = new Error('لا يوجد اتصال بالإنترنت'); e.status = 0; throw e; }
+  if (!r.ok) { const e = new Error(await ghError(r)); e.status = r.status; throw e; }
+  return r.status === 204 ? null : r.json();
+}
+const putFile = (path, branch, text, sha, message, ctx) => api(`contents/${path}`, { method: 'PUT', body: JSON.stringify({ message, content: toB64(TE.encode(text)), branch, ...(sha ? { sha } : {}) }) }, ctx);
+async function getSha(path, branch, ctx) {
+  try { return (await api(`contents/${path}?ref=${encodeURIComponent(branch)}`, {}, ctx)).sha; }
+  catch (e) { if (e.status === 404) return null; throw e; }
+}
+async function pullData() {
+  try {
+    const j = await api(`contents/${DATA_FILE}?ref=${encodeURIComponent(SES.dataBranch)}`);
+    const env = JSON.parse(TD.decode(fromB64(j.content)));
+    return { data: normalize(await unseal(CK, env)), sha: j.sha };
+  } catch (e) { if (e.status === 404) return { data: normalize({}), sha: null }; throw e; }
+}
+async function pushData(data, sha) {
+  const env = { v: 2, ...(await seal(CK, data)) };
+  const msg = (isEditor() ? 'تحديث من المحرر' : 'تحديث من الشيخ') + ' — ' + new Date().toLocaleString('ar-EG');
+  const j = await putFile(DATA_FILE, SES.dataBranch, JSON.stringify(env), sha, msg);
+  return j.content.sha;
+}
+async function ensureDataBranch(ctx, mainBranch) {
+  try { await api(`git/ref/heads/${DATA_BRANCH}`, {}, ctx); }
+  catch (e) {
+    if (e.status !== 404) throw e;
+    const m = await api(`git/ref/heads/${encodeURIComponent(mainBranch)}`, {}, ctx);
+    await api('git/refs', { method: 'POST', body: JSON.stringify({ ref: 'refs/heads/' + DATA_BRANCH, sha: m.object.sha }) }, ctx);
+  }
+}
+async function updateKeys(fn) {
+  const j = await api(`contents/${KEYS_FILE}?ref=${encodeURIComponent(SES.branch)}`);
+  const keys = JSON.parse(TD.decode(fromB64(j.content)));
+  await fn(keys);
+  await putFile(KEYS_FILE, SES.branch, JSON.stringify(keys, null, 1), j.sha, 'تحديث مفاتيح الدخول');
 }
 
 /* ---------- progress ---------- */
@@ -67,8 +154,10 @@ const sortedProjects = list => [...list].sort((a, b) => PSTATUS[a.status].rank -
 function globalStats() {
   let t = 0, d = 0, items = 0, itemsDone = 0;
   DATA.projects.forEach(p => p.items.forEach(i => { t += i.stages.length; d += doneCount(i); items++; if (itemDelivered(i)) itemsDone++; }));
-  return { f: t ? d / t : 0, items, itemsDone, stagesDone: d, stages: t };
+  return { f: t ? d / t : 0, items, itemsDone };
 }
+const openDirs = () => DATA.directives.filter(x => x.status !== 'done');
+const newDirs = () => DATA.directives.filter(x => x.status === 'new');
 
 /* ---------- data ---------- */
 function normalize(d) {
@@ -85,29 +174,78 @@ function normalize(d) {
       })),
     })),
   }));
+  const directives = (Array.isArray(d.directives) ? d.directives : []).map(x => ({
+    id: String(x.id || uid()), date: x.date || nowIso(), text: x.text || '', priority: PRIO[x.priority] ? x.priority : 'normal',
+    kind: x.kind === 'focus' ? 'focus' : 'note', pid: x.pid || null, iid: x.iid || null,
+    status: DSTATUS[x.status] ? x.status : 'new', reply: x.reply || '', replyDate: x.replyDate || '', doneDate: x.doneDate || '',
+  }));
   const log = (Array.isArray(d.log) ? d.log : []).slice(0, 300);
-  return { site, stageTemplate, projects, log, updated: d.updated || '' };
+  return { site, stageTemplate, projects, directives, log, updated: d.updated || '' };
 }
-const newStages = () => DATA.stageTemplate.map(name => ({ id: uid(), name, status: 'todo', date: '', note: '' }));
+const newStages = (d, ids) => d.stageTemplate.map((name, k) => ({ id: ids[k] || uid(), name, status: 'todo', date: '', note: '' }));
+function find(d, pid, iid, sid) {
+  const p = pid ? d.projects.find(x => x.id === pid) : null;
+  const i = p && iid ? p.items.find(x => x.id === iid) : null;
+  const s = i && sid ? i.stages.find(x => x.id === sid) : null;
+  return { p, i, s };
+}
 
-async function fetchPublished() {
+/* ---------- sync: كل تعديل يُحفظ فورًا ---------- */
+function mutate(fn) {
+  try { fn(DATA); } catch (e) { console.error(e); }
+  SYNC.pending.push(fn);
+  renderChrome();
+  kick();
+}
+async function kick() {
+  if (SYNC.running) return;
+  SYNC.running = true; SYNC.error = ''; renderChrome();
+  while (SYNC.pending.length) {
+    const ops = SYNC.pending.splice(0);
+    let ok = false, err = null;
+    for (let a = 0; a < 4 && !ok; a++) {
+      try {
+        const { data, sha } = await pullData();
+        ops.forEach(f => { try { f(data); } catch (e) { console.error(e); } });
+        data.updated = nowIso();
+        SHA = await pushData(data, sha);
+        if (!SYNC.pending.length) DATA = data;
+        else { DATA = data; SYNC.pending.forEach(f => { try { f(DATA); } catch { } }); }
+        ok = true;
+      } catch (e) {
+        err = e;
+        if (e.status === 409 || e.status === 422) { await sleep(600 * (a + 1)); continue; }
+        break;
+      }
+    }
+    if (!ok) { SYNC.pending.unshift(...ops); SYNC.error = err?.message || 'خطأ غير معروف'; break; }
+  }
+  SYNC.running = false;
+  renderChrome();
+  if (!SYNC.error) softRender();
+}
+async function poll() {
+  if (!SES || !DATA || document.hidden || SYNC.running || SYNC.pending.length) return;
   try {
-    const r = await fetch('data.json?t=' + Date.now(), { cache: 'no-store' });
-    if (!r.ok) throw new Error(r.status);
-    return normalize(await r.json());
-  } catch { return null; }
+    const { data, sha } = await pullData();
+    if (sha !== SHA && !SYNC.running && !SYNC.pending.length) { DATA = data; SHA = sha; checkNotices(false); softRender(); }
+  } catch { }
 }
-async function loadData() {
-  let pub = await fetchPublished();
-  const last = readLS(K_PUB);  // نسخة نشرتَها من هذا الجهاز ولم تظهر بعدُ على الموقع
-  if (last && (!pub || (last.updated || '') > (pub.updated || ''))) pub = normalize(last);
-  const draft = readLS(K_DRAFT);
-  DATA = draft ? normalize(draft) : (pub || normalize({}));
-  UI.loadFailed = !pub && !draft;
-}
-function commit() {
-  localStorage.setItem(K_DRAFT, JSON.stringify(DATA));
-  localStorage.setItem(K_EDITOR, '1');
+
+/* ---------- notices ---------- */
+function checkNotices(initial) {
+  const seen = readLS(K_SEEN) || {};
+  const fresh = [];
+  DATA.directives.forEach(x => {
+    const prev = seen[x.id];
+    if (isEditor()) { if (prev === undefined && x.status === 'new') fresh.push(x); }
+    else if (prev && prev !== x.status && x.status !== 'new') fresh.push(x);
+    seen[x.id] = x.status;
+  });
+  localStorage.setItem(K_SEEN, JSON.stringify(seen));
+  if (initial || !fresh.length) return;
+  if (isEditor()) toast(fresh.length === 1 ? `📩 توجيه جديد من الشيخ: ${fresh[0].text.slice(0, 60)}` : `📩 ${num(fresh.length)} توجيهات جديدة من الشيخ`, fresh.some(x => x.priority === 'urgent') ? 'err' : 'ok');
+  else toast(fresh.length === 1 ? `✓ ${DSTATUS[fresh[0].status].label}: ${fresh[0].text.slice(0, 60)}` : `✓ تحديث على ${num(fresh.length)} من توجيهاتك`, 'ok');
 }
 
 /* ---------- small UI pieces ---------- */
@@ -136,8 +274,9 @@ function stageLine(i) {
 }
 function toast(msg, kind = '') {
   const t = $('#toast'); t.textContent = msg; t.className = 'show ' + kind;
-  clearTimeout(toast.t); toast.t = setTimeout(() => t.className = kind, kind === 'err' ? 6000 : 3200);
+  clearTimeout(toast.t); toast.t = setTimeout(() => t.className = kind, kind === 'err' ? 6500 : 3800);
 }
+const MARK = '<svg viewBox="0 0 32 32" width="26" height="26"><rect x="3" y="18" width="6" height="10" rx="1.6" fill="#8FD3C3"/><rect x="13" y="11" width="6" height="17" rx="1.6" fill="#37A496"/><rect x="23" y="4" width="6" height="24" rx="1.6" fill="#fff"/></svg>';
 
 /* ---------- pagination (بدل التمرير) ---------- */
 function paged(key, el, list, o) {
@@ -151,7 +290,7 @@ function paged(key, el, list, o) {
     const rows = Math.max(1, Math.floor((h + gap) / (o.h + gap)));
     const per = cols * rows, pages = Math.max(1, Math.ceil(list.length / per));
     const p = Math.min(Math.max(UI.pages[key] || 0, 0), pages - 1);
-    UI.pages[key] = p;
+    UI.pages[key] = p; UI.pageCount[key] = pages;
     grid.style.gridTemplateColumns = `repeat(${cols},minmax(0,1fr))`;
     grid.style.gridAutoRows = o.h + 'px';
     grid.innerHTML = list.length
@@ -163,14 +302,13 @@ function paged(key, el, list, o) {
         : `<span class="pcount">${num(p + 1)} / ${num(pages)}</span>`;
       pager.innerHTML = `<button class="pg" data-act="pg" data-key="${key}" data-d="-1" ${p === 0 ? 'disabled' : ''} aria-label="الصفحة السابقة">→</button>${dots}<button class="pg" data-act="pg" data-key="${key}" data-d="1" ${p === pages - 1 ? 'disabled' : ''} aria-label="الصفحة التالية">←</button>`;
     } else pager.innerHTML = '';
-    UI.pageCount = UI.pageCount || {}; UI.pageCount[key] = pages;
   };
   UI.drawers[key] = draw;
   draw();
 }
 function turnPage(key, d, abs) {
   if (!UI.drawers[key]) return;
-  const max = (UI.pageCount?.[key] || 1) - 1;
+  const max = (UI.pageCount[key] || 1) - 1;
   UI.pages[key] = abs != null ? abs : Math.min(max, Math.max(0, (UI.pages[key] || 0) + d));
   UI.drawers[key]();
 }
@@ -179,38 +317,240 @@ function turnPage(key, d, abs) {
 function route() {
   const h = location.hash.replace(/^#\/?/, '').split('/').filter(Boolean).map(decodeURIComponent);
   if (!h.length) return { name: 'home' };
-  if (h[0] === 'projects') return { name: 'projects' };
-  if (h[0] === 'log') return { name: 'log' };
-  if (h[0] === 'admin') return { name: 'admin' };
+  if (['projects', 'log', 'admin', 'inbox', 'notes'].includes(h[0])) return { name: h[0] };
   if (h[0] === 'p' && h[1]) return h[2] === 'v' && h[3] ? { name: 'item', pid: h[1], iid: h[3] } : { name: 'project', pid: h[1] };
   return { name: 'home' };
 }
+const NAV = {
+  editor: [['admin', '#/admin', 'إدارة المشاريع'], ['inbox', '#/inbox', 'توجيهات الشيخ'], ['home', '#/', 'صفحة المتابعة'], ['log', '#/log', 'السجل']],
+  sheikh: [['home', '#/', 'الرئيسية'], ['projects', '#/projects', 'المشاريع'], ['log', '#/log', 'سجل الإنجاز'], ['notes', '#/notes', 'توجيهاتي']],
+};
 
-function render() {
+function renderChrome() {
+  const nav = $('#nav'), end = $('#topEnd'), bar_ = $('#noticeBar');
+  if (!SES || !DATA) { nav.innerHTML = ''; end.innerHTML = ''; bar_.hidden = true; return; }
   const r = route();
-  UI.drawers = {}; UI.mainKey = null;
-  document.title = DATA.site.title;
-  $('#siteTitle').textContent = DATA.site.title;
-  $('#siteSub').textContent = DATA.site.subtitle;
-  $('#updated').textContent = DATA.updated ? 'آخر تحديث: ' + fmtDate(DATA.updated, true) : '';
-  const navKey = { home: 'home', projects: 'projects', project: 'projects', item: 'projects', log: 'log' }[r.name];
-  document.querySelectorAll('[data-nav]').forEach(a => a.classList.toggle('on', a.dataset.nav === navKey));
-  const gear = $('#gear');
-  gear.hidden = !(localStorage.getItem(K_EDITOR) || r.name === 'admin');
-  gear.classList.toggle('on', r.name === 'admin');
-  if (r.name === 'admin') localStorage.setItem(K_EDITOR, '1');
-
-  const db = $('#draftBar');
-  db.hidden = !(hasDraft() && r.name !== 'admin');
-  if (!db.hidden) db.innerHTML = `<span>● لديك تعديلات لم تُنشر بعد — محفوظة على هذا الجهاز فقط، ولا يراها الشيخ حتى تنشرها.</span><button data-act="publish">نشر الآن</button><a href="#/admin">لوحة التحرير</a>`;
-
-  const v = $('#view');
-  v.className = 'view-' + r.name;
-  ({ home: viewHome, projects: viewProjects, project: viewProject, item: viewItem, log: viewLog, admin: viewAdmin })[r.name](v, r);
+  const key = { home: 'home', projects: isEditor() ? 'home' : 'projects', project: isEditor() ? 'home' : 'projects', item: isEditor() ? 'home' : 'projects', log: 'log', admin: 'admin', inbox: 'inbox', notes: 'notes' }[r.name];
+  const nNew = newDirs().length, nOpen = openDirs().length;
+  nav.innerHTML = NAV[SES.role].map(([k, h, l]) => {
+    const badge = k === 'inbox' && nNew ? `<em>${num(nNew)}</em>` : k === 'notes' && nOpen ? `<em class="soft">${num(nOpen)}</em>` : '';
+    return `<a href="${h}" class="${k === key ? 'on' : ''}">${l}${badge}</a>`;
+  }).join('');
+  const sync = SYNC.error ? `<button class="sync err" data-act="retry" title="${esc(SYNC.error)}">⚠ لم يُحفظ — أعد المحاولة</button>`
+    : (SYNC.running || SYNC.pending.length) ? '<span class="sync busy">جارٍ الحفظ…</span>'
+    : '<span class="sync ok" title="كل التعديلات محفوظة">✓ محفوظ</span>';
+  end.innerHTML = `${sync}
+    ${!isEditor() ? '<button class="btn sm compose-btn" data-act="compose">＋ توجيه جديد</button>' : ''}
+    <span class="who">${ROLE[SES.role]}</span>
+    <button class="ico-top" data-act="logout" title="خروج"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3"/><path d="M10 17l-5-5 5-5"/><path d="M5 12h11"/></svg></button>`;
+  // شريط التنبيه
+  let note = '';
+  if (SYNC.error) note = `<div class="nb err">⚠ تعذّر حفظ آخر التعديلات: ${esc(SYNC.error)} <button data-act="retry">إعادة المحاولة</button></div>`;
+  else if (isEditor() && nNew && r.name !== 'inbox') {
+    const urgent = newDirs().some(x => x.priority === 'urgent');
+    note = `<div class="nb ${urgent ? 'urg' : ''}">📩 لديك ${num(nNew)} ${nNew === 1 ? 'توجيه جديد' : 'توجيهات جديدة'} من الشيخ${urgent ? ' — منها عاجل' : ''} <a href="#/inbox">عرض التوجيهات</a></div>`;
+  }
+  bar_.innerHTML = note; bar_.hidden = !note;
+  document.title = (isEditor() && nNew ? `(${num(nNew)}) ` : '') + DATA.site.title;
 }
 
-/* =================== الصفحات =================== */
+function render() {
+  if (!SES || !DATA) return;
+  let r = route();
+  if (!isEditor() && ['admin', 'inbox'].includes(r.name)) { location.replace('#/'); return; }
+  if (isEditor() && r.name === 'notes') { location.replace('#/inbox'); return; }
+  UI.drawers = {}; UI.mainKey = null; UI.itemNav = null; UI.dirty = false;
+  $('#siteTitle').textContent = DATA.site.title;
+  $('#siteSub').textContent = DATA.site.subtitle;
+  renderChrome();
+  const v = $('#view');
+  v.className = 'view-' + r.name;
+  ({ home: viewHome, projects: viewProjects, project: viewProject, item: viewItem, log: viewLog, admin: viewAdmin, inbox: viewInbox, notes: viewNotes })[r.name](v, r);
+}
+function renderKeep() {
+  const a = $('.aed')?.scrollTop, b = $('.alist')?.scrollTop;
+  render();
+  if ($('.aed')) $('.aed').scrollTop = a || 0;
+  if ($('.alist')) $('.alist').scrollTop = b || 0;
+}
+function softRender() {
+  if (!SES || !DATA) return;
+  renderChrome();
+  if ($('#dlg').open) { if (UI.modal?.type === 'item') drawModal(); UI.dirty = true; return; }
+  const ae = document.activeElement;
+  if (ae && ae.matches('input,textarea,select') && $('#view').contains(ae)) { UI.dirty = true; return; }
+  renderKeep();
+}
 
+/* =================== الدخول والإعداد =================== */
+function lock(html) {
+  document.body.classList.add('locked');
+  $('#siteTitle').textContent = 'متابعة المشاريع'; $('#siteSub').textContent = '';
+  renderChrome();
+  $('#view').className = 'view-gate';
+  $('#view').innerHTML = html;
+}
+async function showGate(msg) {
+  lock('<div class="loading">جارٍ التحميل…</div>');
+  let r = null;
+  try { r = await fetch('keys.json?t=' + Date.now(), { cache: 'no-store' }); } catch { }
+  if (!r || (!r.ok && r.status !== 404)) {
+    return lock(`<div class="gate"><div class="card gate-card"><div class="gate-mark">${MARK}</div><h1>تعذّر الاتصال</h1><p>تأكد من اتصال الإنترنت ثم أعد المحاولة.</p><button class="btn primary big" onclick="location.reload()">إعادة المحاولة</button></div></div>`);
+  }
+  if (r.status === 404) return showSetup();
+  UI.keys = await r.json();
+  lock(`<div class="gate"><form class="card gate-card" id="loginForm" autocomplete="on">
+    <div class="gate-mark">${MARK}</div>
+    <h1>${esc(UI.keys.title || 'متابعة المشاريع')}</h1>
+    <p>أدخل كلمة المرور للدخول</p>
+    <input type="text" name="username" autocomplete="username" value="projects" hidden>
+    <input type="password" id="pw" autocomplete="current-password" placeholder="كلمة المرور" required>
+    <label class="chk"><input type="checkbox" id="remember" checked> تذكّرني على هذا الجهاز</label>
+    <button class="btn primary big" id="loginBtn">دخول</button>
+    <p class="gate-err" id="gateErr">${esc(msg || '')}</p>
+  </form></div>`);
+  setTimeout(() => $('#pw')?.focus(), 50);
+}
+async function doLogin() {
+  const pw = $('#pw').value, btn = $('#loginBtn'), err = $('#gateErr');
+  if (!pw) return;
+  btn.disabled = true; btn.textContent = 'جارٍ التحقق…'; err.textContent = '';
+  let ses = null;
+  for (const v of UI.keys.vaults || []) {
+    try {
+      const inner = await unseal(await kek(pw, fromB64(v.salt), v.iter || ITER), v);
+      const K = await importK(inner.k);
+      const sec = await unseal(K, UI.keys.secret);
+      ses = { role: inner.role, k: inner.k, ...sec }; CK = K; break;
+    } catch { }
+  }
+  if (!ses) { btn.disabled = false; btn.textContent = 'دخول'; err.textContent = 'كلمة المرور غير صحيحة'; $('#pw').select(); return; }
+  SES = ses;
+  saveSession($('#remember').checked);
+  if (!location.hash || location.hash === '#' || location.hash === '#/') location.hash = isEditor() ? '#/admin' : '#/';
+  enterApp();
+}
+function saveSession(remember) {
+  localStorage.removeItem(K_SESSION); sessionStorage.removeItem(K_SESSION);
+  (remember ? localStorage : sessionStorage).setItem(K_SESSION, JSON.stringify(SES));
+}
+function updateSession() { (localStorage.getItem(K_SESSION) ? localStorage : sessionStorage).setItem(K_SESSION, JSON.stringify(SES)); }
+function logout(msg) {
+  localStorage.removeItem(K_SESSION); sessionStorage.removeItem(K_SESSION);
+  SES = null; CK = null; DATA = null; SHA = null; SYNC.pending = []; SYNC.error = '';
+  if ($('#dlg').open) $('#dlg').close();
+  history.replaceState(null, '', location.pathname);
+  showGate(msg);
+}
+
+function showSetup() {
+  const host = location.hostname, seg = location.pathname.split('/').filter(Boolean)[0];
+  const owner = host.endsWith('.github.io') ? host.split('.')[0] : '';
+  const repo = owner ? (seg && !seg.includes('.') ? seg : `${owner}.github.io`) : '';
+  lock(`<div class="gate"><form class="card gate-card wide" id="setupForm">
+    <div class="gate-mark">${MARK}</div>
+    <h1>الإعداد لأول مرة</h1>
+    <p>مرة واحدة فقط: اربط الصفحة بمستودعها، واختر كلمتَي المرور.<br>كل البيانات تُحفظ مشفّرة، ولا يفتحها إلا من يعرف إحدى الكلمتين.</p>
+    <div class="form-grid">
+      <label>اسم الحساب على GitHub<input dir="ltr" id="sOwner" value="${esc(owner)}" required></label>
+      <label>اسم المستودع<input dir="ltr" id="sRepo" value="${esc(repo)}" required></label>
+      <label style="grid-column:1/-1">مفتاح GitHub (Fine-grained token)<input dir="ltr" type="password" id="sToken" placeholder="github_pat_…" autocomplete="off" required></label>
+      <label>كلمة مرورك (المحرِّر)<input type="password" id="sP1" autocomplete="new-password" minlength="6" required></label>
+      <label>تأكيدها<input type="password" id="sP1b" autocomplete="new-password" required></label>
+      <label>كلمة مرور الشيخ<input type="password" id="sP2" autocomplete="new-password" minlength="6" required></label>
+      <label>تأكيدها<input type="password" id="sP2b" autocomplete="new-password" required></label>
+    </div>
+    <details class="howto"><summary>كيف أُنشئ مفتاح GitHub؟</summary><ol>
+      <li>GitHub ← Settings ← Developer settings ← Personal access tokens ← <b>Fine-grained tokens</b> ← Generate new token.</li>
+      <li>Expiration: أطول مدة متاحة. Repository access: <b>Only select repositories</b> ← مستودع هذه الصفحة وحده.</li>
+      <li>Permissions ← Repository permissions ← <b>Contents</b>: <b>Read and write</b>.</li>
+      <li>انسخ المفتاح والصقه في الخانة أعلاه.</li>
+    </ol></details>
+    <button class="btn primary big" id="setupBtn">حفظ وبدء الاستخدام</button>
+    <p class="gate-err" id="gateErr"></p>
+  </form></div>`);
+}
+async function doSetup() {
+  const g = id => $('#' + id).value.trim();
+  const err = $('#gateErr'), btn = $('#setupBtn');
+  const owner = g('sOwner'), repo = g('sRepo'), token = g('sToken');
+  const p1 = $('#sP1').value, p1b = $('#sP1b').value, p2 = $('#sP2').value, p2b = $('#sP2b').value;
+  if (p1.length < 6 || p2.length < 6) return err.textContent = 'كلمة المرور ٦ أحرف على الأقل (والأطول أأمن)';
+  if (p1 !== p1b) return err.textContent = 'تأكيد كلمة مرورك غير مطابق';
+  if (p2 !== p2b) return err.textContent = 'تأكيد كلمة مرور الشيخ غير مطابق';
+  if (p1 === p2) return err.textContent = 'اجعل كلمة مرورك مختلفة عن كلمة مرور الشيخ';
+  btn.disabled = true; err.textContent = '';
+  const step = t => btn.textContent = t;
+  try {
+    const ctx = { owner, repo, token };
+    step('التحقق من المفتاح…');
+    const info = await api('', {}, ctx);
+    if (info.permissions && !info.permissions.push) throw new Error('المفتاح لا يملك صلاحية الكتابة على المستودع');
+    const main = info.default_branch || 'main';
+    step('تجهيز مكان البيانات…');
+    await ensureDataBranch(ctx, main);
+    const raw = toB64(rnd(32));
+    CK = await importK(raw);
+    SES = { role: 'editor', k: raw, token, owner, repo, branch: main, dataBranch: DATA_BRANCH };
+    step('تشفير البيانات…');
+    DATA = normalize({});
+    SHA = await pushData(DATA, await getSha(DATA_FILE, DATA_BRANCH, ctx));
+    step('حفظ كلمات المرور…');
+    const keys = { v: 2, title: DATA.site.title, vaults: [await makeVault('editor', p1, raw), await makeVault('sheikh', p2, raw)], secret: await seal(CK, secretOf(SES)) };
+    await putFile(KEYS_FILE, main, JSON.stringify(keys, null, 1), await getSha(KEYS_FILE, main, ctx), 'إعداد الدخول', ctx);
+    saveSession(true);
+    location.hash = '#/admin';
+    await enterApp();
+    toast('تم الإعداد ✓ — كلمة مرور الشيخ تعمل خلال دقيقة أو دقيقتين', 'ok');
+  } catch (e) {
+    SES = null; CK = null; DATA = null;
+    btn.disabled = false; step('حفظ وبدء الاستخدام');
+    err.textContent = 'تعذّر الإعداد: ' + e.message;
+  }
+}
+
+async function enterApp() {
+  lock('<div class="loading">جارٍ تحميل البيانات…</div>');
+  try {
+    const { data, sha } = await pullData();
+    DATA = data; SHA = sha;
+  } catch (e) {
+    if (e.status === 401 && await refreshSecret()) return enterApp();
+    if (e.status === 401 && isEditor()) return showTokenFix();
+    return lock(`<div class="gate"><div class="card gate-card"><div class="gate-mark">${MARK}</div><h1>تعذّر تحميل البيانات</h1><p>${esc(e.message)}${e.status === 401 ? '<br>أبلغ المحرِّر ليجدّد مفتاح GitHub.' : ''}</p><button class="btn primary big" onclick="location.reload()">إعادة المحاولة</button><button class="btn ghost" data-act="logout">خروج</button></div></div>`);
+  }
+  document.body.classList.remove('locked');
+  checkNotices(true);
+  if (!location.hash || location.hash === '#') location.replace(isEditor() ? '#/admin' : '#/');
+  render();
+}
+async function refreshSecret() {
+  try {
+    const r = await fetch('keys.json?t=' + Date.now(), { cache: 'no-store' });
+    const sec = await unseal(CK, (await r.json()).secret);
+    if (sec.token && sec.token !== SES.token) { Object.assign(SES, sec); updateSession(); return true; }
+  } catch { }
+  return false;
+}
+function showTokenFix() {
+  lock(`<div class="gate"><form class="card gate-card" id="tokenForm">
+    <div class="gate-mark">${MARK}</div><h1>انتهت صلاحية مفتاح GitHub</h1>
+    <p>أنشئ مفتاحًا جديدًا بنفس الطريقة (Contents: Read and write على مستودع الصفحة) والصقه هنا. كلمات المرور لا تتغير.</p>
+    <input dir="ltr" type="password" id="newToken" placeholder="github_pat_…" autocomplete="off" required>
+    <button class="btn primary big" id="tokenBtn">حفظ المفتاح الجديد</button>
+    <button class="btn ghost" type="button" data-act="logout">خروج</button>
+    <p class="gate-err" id="gateErr"></p></form></div>`);
+}
+async function replaceToken(token) {
+  const ctx = { owner: SES.owner, repo: SES.repo, token };
+  const info = await api('', {}, ctx);
+  if (info.permissions && !info.permissions.push) throw new Error('المفتاح الجديد لا يملك صلاحية الكتابة');
+  SES.token = token;
+  await updateKeys(async k => { k.secret = await seal(CK, secretOf(SES)); });
+  updateSession();
+}
+
+/* =================== صفحات المتابعة =================== */
 function viewHome(v) {
   const ps = sortedProjects(DATA.projects);
   const act = ps.filter(p => p.status === 'active');
@@ -240,7 +580,7 @@ function viewHome(v) {
   });
   paged('recent', $('#pg-recent'), DATA.log, { cols: 1, h: 52, gap: 0, empty: 'لم يُسجَّل إنجاز بعد', render: logMini });
   paged('others', $('#pg-others'), ps.filter(p => p !== hp), {
-    minW: 220, h: 96, empty: 'لا مشاريع أخرى',
+    minW: 220, h: 96, empty: DATA.projects.length ? 'لا مشاريع أخرى' : 'لا مشاريع بعد',
     render: p => { const f = projectProgress(p); return `<a class="mcard" href="#/p/${p.id}"><div class="mcard-t"><b>${esc(p.name)}</b>${pill(p.status)}</div>${bar(f)}<div class="mcard-f"><span>اكتمل ${num(P(f))}٪</span><span>${num(p.items.length)} فيديو</span></div></a>`; },
   });
   UI.mainKey = 'others';
@@ -268,9 +608,11 @@ function heroHTML(p, act) {
   <div class="paged" id="pg-hero"></div>`;
 }
 function heroEmpty() {
+  const none = !DATA.projects.length;
   return `<div class="hero-empty">
-    <h2>${DATA.projects.length ? 'لا يوجد مشروع قيد العمل الآن' : 'لم تُضَف مشاريع بعد'}</h2>
-    <p>${DATA.projects.length ? 'المشاريع الحالية في القائمة بالأسفل، ويمكن فتح أي منها لرؤية تفاصيله.' : (UI.loadFailed ? 'تعذّر تحميل ملف البيانات data.json.' : 'ستظهر المشاريع هنا فور إضافتها ونشرها.')}</p>
+    <h2>${none ? 'لا توجد مشاريع بعد' : 'لا يوجد مشروع قيد العمل الآن'}</h2>
+    <p>${none ? (isEditor() ? 'ابدأ بإضافة مشروعك الأول من «إدارة المشاريع».' : 'ستظهر المشاريع هنا فور إضافتها.') : 'المشاريع الحالية في القائمة بالأسفل، ويمكن فتح أي منها لرؤية تفاصيله.'}</p>
+    ${none && isEditor() ? '<a class="btn primary" href="#/admin">إدارة المشاريع ←</a>' : ''}
   </div>`;
 }
 const logMini = l => `<div class="lmini"><span class="ck">✓</span><div><b>${esc(l.stage)} — ${esc(l.item)}</b><small>${esc(l.project)} · ${ago(l.date)}</small></div></div>`;
@@ -285,7 +627,7 @@ function viewProjects(v) {
       <div class="filters">${opts.map(([k, l]) => { const c = k === 'all' ? all.length : all.filter(p => p.status === k).length; return `<button data-act="filter" data-f="${k}" class="${f === k ? 'on' : ''}">${l}<small>${num(c)}</small></button>`; }).join('')}</div>
     </div>
     <div class="paged grow" id="pg-projects"></div>`;
-  paged('projects-' + f, $('#pg-projects'), list, { minW: 300, h: 196, gap: 16, render: projectCard, empty: 'لا مشاريع في هذا التصنيف' });
+  paged('projects-' + f, $('#pg-projects'), list, { minW: 300, h: 196, gap: 16, render: projectCard, empty: DATA.projects.length ? 'لا مشاريع في هذا التصنيف' : 'لا مشاريع بعد' });
   UI.mainKey = 'projects-' + f;
 }
 function projectCard(p) {
@@ -303,6 +645,11 @@ function projectCard(p) {
     <div class="pc-now">${now}</div>
   </a>`;
 }
+function actionsFor(pid, iid) {
+  if (isEditor()) return `<button class="btn sm" data-act="goto-admin" data-pid="${pid}">✎ تعديل في الإدارة</button>`;
+  return `<button class="btn sm" data-act="compose" data-pid="${pid}" ${iid ? `data-iid="${iid}"` : ''}>✉ توجيه بخصوص ${iid ? 'هذا الفيديو' : 'هذا المشروع'}</button>
+    <button class="btn sm primary" data-act="compose" data-pid="${pid}" ${iid ? `data-iid="${iid}"` : ''} data-focus="1">⚑ اطلب العمل عليه الآن</button>`;
+}
 
 function viewProject(v, r) {
   const p = findP(r.pid);
@@ -310,7 +657,7 @@ function viewProject(v, r) {
   const f = projectProgress(p), ci = currentItem(p);
   const delivered = p.items.filter(itemDelivered).length;
   const inprog = p.items.filter(i => !itemDelivered(i) && doneCount(i) + i.stages.filter(s => s.status === 'doing').length > 0).length;
-  v.innerHTML = `<div class="crumbs"><a href="#/projects">المشاريع</a><span>‹</span><b>${esc(p.name)}</b></div>
+  v.innerHTML = `<div class="crumbs"><a href="#/projects">المشاريع</a><span>‹</span><b>${esc(p.name)}</b><span class="sp"></span>${actionsFor(p.id)}</div>
     <section class="card phead">
       ${ringBox(f, 108, 10, '', true)}
       <div class="ph-info">
@@ -352,7 +699,7 @@ function viewItem(v, r) {
     : !cs ? 'لم تُحدَّد مراحل لهذا الفيديو بعد.'
     : cs.status === 'doing' ? `جارٍ الآن: ${esc(cs.name)} — أُنجزت ${num(doneCount(it))} من ${num(it.stages.length)} مراحل.`
     : `${doneCount(it) ? 'المرحلة التالية' : 'لم يبدأ العمل بعد — أول مرحلة'}: ${esc(cs.name)}`;
-  v.innerHTML = `<div class="crumbs"><a href="#/projects">المشاريع</a><span>‹</span><a href="#/p/${p.id}">${esc(p.name)}</a><span>‹</span><b>${esc(it.name)}</b></div>
+  v.innerHTML = `<div class="crumbs"><a href="#/projects">المشاريع</a><span>‹</span><a href="#/p/${p.id}">${esc(p.name)}</a><span>‹</span><b>${esc(it.name)}</b><span class="sp"></span>${actionsFor(p.id, it.id)}</div>
     <section class="card ihead">
       ${ringBox(f, 108, 10, '', true)}
       <div class="ph-info">
@@ -391,52 +738,123 @@ function viewLog(v) {
   });
   UI.mainKey = 'log';
 }
-
 function notFound(v) {
   v.innerHTML = `<div class="hero-empty"><h2>الصفحة غير موجودة</h2><p>ربما حُذف هذا العنصر. <a href="#/" style="color:var(--teal)">العودة للرئيسية</a></p></div>`;
 }
 
-/* =================== لوحة التحرير =================== */
-
-function getGH() {
-  const g = readLS(K_GH) || {};
-  const host = location.hostname, seg = location.pathname.split('/').filter(Boolean)[0];
-  const owner = host.endsWith('.github.io') ? host.split('.')[0] : '';
-  return {
-    owner: g.owner ?? owner, repo: g.repo ?? (owner ? (seg && !seg.includes('.') ? seg : `${owner}.github.io`) : ''),
-    branch: g.branch || 'main', path: g.path || 'data.json', token: g.token || '',
-  };
+/* =================== التوجيهات =================== */
+function dirCard(x) {
+  const p = x.pid && findP(x.pid), i = p && x.iid ? p.items.find(y => y.id === x.iid) : null;
+  const ref = p ? `<a class="dc-ref" href="#/p/${p.id}${i ? '/v/' + i.id : ''}">↳ ${esc(p.name)}${i ? ' ‹ ' + esc(i.name) : ''}</a>` : '';
+  let acts = '';
+  if (isEditor()) {
+    if (x.kind === 'focus' && x.status !== 'done' && p) acts += `<button class="btn sm primary" data-act="dfocus" data-id="${x.id}">▶ ابدأ العمل عليه</button>`;
+    if (x.status === 'new') acts += `<button class="btn sm" data-act="dstatus" data-id="${x.id}" data-s="seen">تم الاطلاع</button>`;
+    if (x.status !== 'done') acts += `<button class="btn sm" data-act="dstatus" data-id="${x.id}" data-s="done">✓ تم التنفيذ</button>`;
+    else acts += `<button class="btn sm ghost" data-act="dstatus" data-id="${x.id}" data-s="seen">إعادة فتحه</button>`;
+    acts += `<button class="btn sm ghost" data-act="dreply" data-id="${x.id}">${x.reply ? 'تعديل الرد' : '↩ رد'}</button>`;
+  } else {
+    acts += `<button class="btn sm ghost danger" data-act="ddel" data-id="${x.id}">حذف</button>`;
+  }
+  return `<div class="dcard ${x.priority} st-${x.status}">
+    <div class="dc-h"><span class="pill ${PRIO[x.priority].cls}">${PRIO[x.priority].label}</span>${x.kind === 'focus' ? '<span class="pill pr-focus">⚑ طلب بدء العمل</span>' : ''}<span class="dc-date" title="${fmtDate(x.date, true)}">${ago(x.date)}</span><span class="sp"></span><span class="pill ${DSTATUS[x.status].cls}">${DSTATUS[x.status].label}</span></div>
+    <p class="dc-t" title="${esc(x.text)}">${esc(x.text)}</p>
+    ${ref}
+    ${x.reply ? `<div class="dc-reply" title="${esc(x.reply)}"><b>${isEditor() ? 'ردّك' : 'الرد'}:</b> ${esc(x.reply)}</div>` : ''}
+    <div class="dc-act">${acts}</div>
+  </div>`;
 }
-const setGH = g => localStorage.setItem(K_GH, JSON.stringify(g));
+function dirList(v, title, sub, extra) {
+  const f = UI.dfilter;
+  const all = DATA.directives;
+  const opts = [['open', 'المفتوحة', all.filter(x => x.status !== 'done').length], ['new', 'الجديدة', all.filter(x => x.status === 'new').length], ['done', 'المنفَّذة', all.filter(x => x.status === 'done').length], ['all', 'الكل', all.length]];
+  const list = all.filter(x => f === 'all' || (f === 'open' ? x.status !== 'done' : x.status === f));
+  v.innerHTML = `<div class="page-h"><div><h2>${title}</h2><p>${sub}</p></div>
+      <div class="filters">${opts.map(([k, l, c]) => `<button data-act="dfilter" data-f="${k}" class="${f === k ? 'on' : ''}">${l}<small>${num(c)}</small></button>`).join('')}${extra || ''}</div></div>
+    <div class="paged grow" id="pg-dirs"></div>`;
+  paged('dirs-' + f, $('#pg-dirs'), list, { minW: 380, h: 196, gap: 14, render: dirCard, empty: isEditor() ? 'لا توجيهات هنا' : 'لا توجيهات هنا — أرسل توجيهًا من زر «＋ توجيه جديد»' });
+  UI.mainKey = 'dirs-' + f;
+}
+const viewInbox = v => dirList(v, 'توجيهات الشيخ', 'ما يطلبه الشيخ أو ينبّه عليه — يرى الشيخ حالة كل توجيه وردّك عليه.');
+const viewNotes = v => dirList(v, 'توجيهاتي', 'ما أرسلتَه للمحرِّر وحالته: لم يُطَّلع عليه ← تم الاطلاع ← تم التنفيذ.', '<button class="btn sm primary" data-act="compose">＋ توجيه جديد</button>');
 
+function openCompose(pre = {}) {
+  UI.modal = { type: 'compose' };
+  const ps = sortedProjects(DATA.projects);
+  const d = $('#dlg');
+  d.innerHTML = `<form method="dialog" class="modal" style="width:min(640px,94vw)">
+    <div class="m-h"><h3>${pre.focus ? '⚑ طلب بدء العمل' : '✉ توجيه جديد'}</h3><button class="ico" value="close" aria-label="إغلاق">✕</button></div>
+    <label class="fl">النص<textarea id="dText" rows="4" placeholder="${pre.focus ? 'ملاحظة مع الطلب (اختياري)…' : 'اكتب التوجيه أو التنبيه…'}"></textarea></label>
+    <div class="form-grid">
+      <label>بخصوص مشروع (اختياري)<select id="dProj"><option value="">— عام —</option>${ps.map(p => `<option value="${p.id}" ${pre.pid === p.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select></label>
+      <label>فيديو محدد (اختياري)<select id="dItem">${itemOptions(pre.pid, pre.iid)}</select></label>
+    </div>
+    <div class="fl">الأهمية<div class="seg-status" id="dPrio">${Object.entries(PRIO).map(([k, s]) => `<label class="segr"><input type="radio" name="prio" value="${k}" ${k === (pre.focus ? 'important' : 'normal') ? 'checked' : ''}><span>${s.label}</span></label>`).join('')}</div></div>
+    <label class="chk"><input type="checkbox" id="dFocus" ${pre.focus ? 'checked' : ''}> اطلب البدء في العمل عليه الآن</label>
+    <div class="m-f"><span class="sp"></span><button class="btn ghost" value="close">إلغاء</button><button type="button" class="btn primary" data-act="send-dir">إرسال</button></div>
+  </form>`;
+  if (!d.open) d.showModal();
+  setTimeout(() => $('#dText')?.focus(), 30);
+}
+function itemOptions(pid, iid) {
+  const p = pid && findP(pid);
+  return `<option value="">— المشروع كله —</option>${p ? p.items.map(i => `<option value="${i.id}" ${iid === i.id ? 'selected' : ''}>${esc(i.name)}</option>`).join('') : ''}`;
+}
+function sendDirective() {
+  const text = $('#dText').value.trim(), pid = $('#dProj').value || null, iid = $('#dItem').value || null;
+  const focus = $('#dFocus').checked, priority = (document.querySelector('input[name=prio]:checked') || {}).value || 'normal';
+  if (focus && !pid) return toast('اختر المشروع الذي تطلب البدء فيه', 'err');
+  if (!text && !focus) return toast('اكتب نص التوجيه أولًا', 'err');
+  let t = text;
+  if (focus && !t) { const p = findP(pid), i = iid && p.items.find(x => x.id === iid); t = `اعمل على «${i ? i.name : p.name}» الآن.`; }
+  const x = { id: uid(), date: nowIso(), text: t, priority, kind: focus ? 'focus' : 'note', pid, iid, status: 'new', reply: '', replyDate: '', doneDate: '' };
+  $('#dlg').close();
+  mutate(d => { if (!d.directives.some(y => y.id === x.id)) d.directives.unshift({ ...x }); });
+  toast('أُرسل التوجيه ✓', 'ok');
+}
+function openReply(id) {
+  const x = DATA.directives.find(y => y.id === id); if (!x) return;
+  UI.modal = { type: 'reply', id };
+  const d = $('#dlg');
+  d.innerHTML = `<form method="dialog" class="modal" style="width:min(600px,94vw)">
+    <div class="m-h"><h3>↩ الرد على التوجيه</h3><button class="ico" value="close">✕</button></div>
+    <div class="note" style="margin:0">${esc(x.text)}</div>
+    <textarea id="rText" rows="4" placeholder="اكتب ردّك…">${esc(x.reply)}</textarea>
+    <div class="m-f"><span class="sp"></span><button class="btn ghost" value="close">إلغاء</button><button type="button" class="btn primary" data-act="save-reply" data-id="${id}">حفظ الرد</button></div>
+  </form>`;
+  if (!d.open) d.showModal();
+  setTimeout(() => $('#rText')?.focus(), 30);
+}
+
+/* =================== إدارة المشاريع (المحرِّر) =================== */
 function viewAdmin(v) {
   let sel = UI.adminSel;
-  if (!(sel === 'settings' || (sel && findP(sel)))) sel = sortedProjects(DATA.projects)[0]?.id || 'settings';
+  if (!(sel === 'settings' || (sel && findP(sel)))) sel = sortedProjects(DATA.projects)[0]?.id || null;
   UI.adminSel = sel;
+  const nNew = newDirs().length;
   v.innerHTML = `<div class="card admin-bar">
-      <div><h2>لوحة التحرير</h2><p>${hasDraft() ? '<span class="warn">● تعديلات غير منشورة — محفوظة على هذا الجهاز فقط</span>' : '<span class="ok">● لا تعديلات معلّقة — ما تراه هو المنشور</span>'}</p></div>
+      <div><h2>إدارة المشاريع</h2><p class="hint" style="margin:0">كل تعديل يُحفظ تلقائيًا ويظهر للشيخ مباشرة.</p></div>
       <div class="admin-actions">
-        <button class="btn primary" data-act="publish" ${UI.busy ? 'disabled' : ''}>${UI.busy ? 'جارٍ النشر…' : '⇪ نشر التحديث للشيخ'}</button>
-        <button class="btn ghost" data-act="download">تنزيل data.json</button>
-        <label class="btn ghost">استيراد ملف<input type="file" accept=".json,application/json" data-file="import" hidden></label>
-        ${hasDraft() ? '<button class="btn ghost danger" data-act="discard">تجاهل التعديلات</button>' : ''}
-        <a class="btn ghost" href="#/">معاينة الصفحة ←</a>
+        ${nNew ? `<a class="btn ${newDirs().some(x => x.priority === 'urgent') ? 'danger' : ''}" href="#/inbox">📩 ${num(nNew)} توجيه جديد</a>` : ''}
+        <a class="btn ghost" href="#/">صفحة المتابعة كما يراها الشيخ ←</a>
       </div>
     </div>
     <div class="admin">
       <nav class="card alist">
         <h4>المشاريع</h4>
-        ${sortedProjects(DATA.projects).map(p => `<button class="aitem ${sel === p.id ? 'on' : ''}" data-act="asel" data-id="${p.id}"><span>${esc(p.name)}</span>${pill(p.status)}</button>`).join('') || '<p class="hint" style="margin:4px 8px">لا مشاريع بعد</p>'}
-        <div class="anew"><input id="newProject" placeholder="اسم مشروع جديد…" data-enter="add-project"><button class="btn sm" data-act="add-project">إضافة</button></div>
+        ${sortedProjects(DATA.projects).map(p => `<button class="aitem ${sel === p.id ? 'on' : ''}" data-act="asel" data-id="${p.id}"><span>${esc(p.name)}</span>${pill(p.status)}</button>`).join('') || '<p class="hint" style="margin:4px 8px">لا مشاريع بعد — أضف أول مشروع ↓</p>'}
+        <div class="anew"><input id="newProject" placeholder="اسم مشروع جديد…" data-enter="add-project"><button class="btn sm primary" data-act="add-project">إضافة</button></div>
         <hr>
-        <button class="aitem ${sel === 'settings' ? 'on' : ''}" data-act="asel" data-id="settings"><span>⚙ الإعدادات والربط بـ GitHub</span></button>
+        <button class="aitem ${sel === 'settings' ? 'on' : ''}" data-act="asel" data-id="settings"><span>⚙ الإعدادات وكلمات المرور</span></button>
       </nav>
       <section class="card aed">${sel === 'settings' ? settingsEd() : projectEd(findP(sel))}</section>
     </div>`;
 }
 
 function projectEd(p) {
+  if (!p) return `<div class="hero-empty"><h2>أضف مشروعك الأول</h2><p>اكتب اسم المشروع في القائمة الجانبية ثم «إضافة».</p></div>`;
   const f = projectProgress(p);
+  const dirs = DATA.directives.filter(x => x.pid === p.id && x.status !== 'done');
   return `<div class="ed-h">
       <input class="title-in" data-bind="p.name" data-pid="${p.id}" value="${esc(p.name)}" aria-label="اسم المشروع">
       <button class="btn ghost danger sm" data-act="del-project" data-pid="${p.id}">حذف المشروع</button>
@@ -447,6 +865,7 @@ function projectEd(p) {
       ${p.status !== 'active' ? `<button class="btn primary" data-act="pstatus" data-pid="${p.id}" data-s="active">▶ أعمل عليه الآن</button>` : '<span class="pill live"><i class="dot"></i>يظهر في الرئيسية كمشروع جارٍ</span>'}
       <span class="hint" style="margin:0 auto 0 0">الإنجاز: <b>${num(P(f))}٪</b></span>
     </div>
+    ${dirs.length ? `<div class="ed-dirs"><h4>📩 توجيهات الشيخ على هذا المشروع</h4>${dirs.map(x => `<div class="ed-dir ${x.priority}"><span class="pill ${PRIO[x.priority].cls}">${PRIO[x.priority].label}</span><span class="t">${esc(x.text)}</span><a href="#/inbox" class="hint" style="margin:0">في صندوق التوجيهات ←</a></div>`).join('')}</div>` : ''}
     <div class="ed-sec">
       <h4>الفيديوهات / النقاط (${num(p.items.length)})</h4>
       <p class="hint">اضغط على أي مرحلة لتغيير حالتها: لم تبدأ ← جارية ← تمّت ← لم تبدأ. زر ● يحدد ما تعمل عليه الآن، وزر ✎ لتعديل المراحل والتواريخ والملاحظات.</p>
@@ -475,7 +894,9 @@ function projectEd(p) {
 }
 
 function settingsEd() {
-  const g = getGH();
+  const pwBox = (role, title) => `<div class="secbox"><h4>${title}</h4>
+    <div class="form-grid"><input type="password" id="pw-${role}-1" placeholder="كلمة المرور الجديدة" autocomplete="new-password"><input type="password" id="pw-${role}-2" placeholder="تأكيدها" autocomplete="new-password"></div>
+    <button class="btn sm" data-act="sec-pw" data-role="${role}">تغيير</button></div>`;
   return `<div class="ed-sec" style="margin-top:0">
       <h3>إعدادات الصفحة</h3>
       <div class="form-grid" style="margin-top:10px">
@@ -487,27 +908,26 @@ function settingsEd() {
       <p class="hint">تغييرها لا يمسّ الفيديوهات الموجودة؛ لتطبيقها على فيديو قائم افتح ✎ ثم «إعادة للمراحل الافتراضية».</p>
     </div>
     <div class="ed-sec">
-      <h3>الربط بـ GitHub — للنشر بضغطة زر</h3>
-      <p class="hint">هذه البيانات تُحفظ في متصفح هذا الجهاز فقط، ولا تُكتب في data.json ولا يراها أحد.</p>
-      <div class="form-grid">
-        <label>اسم الحساب (owner)<input dir="ltr" data-bind="gh.owner" value="${esc(g.owner)}" placeholder="username"></label>
-        <label>اسم المستودع (repo)<input dir="ltr" data-bind="gh.repo" value="${esc(g.repo)}" placeholder="projects-tracker"></label>
-        <label>الفرع (branch)<input dir="ltr" data-bind="gh.branch" value="${esc(g.branch)}"></label>
-        <label>مسار ملف البيانات<input dir="ltr" data-bind="gh.path" value="${esc(g.path)}"></label>
-        <label style="grid-column:1/-1">مفتاح الوصول (Fine-grained token)<input dir="ltr" type="password" autocomplete="off" data-bind="gh.token" value="${esc(g.token)}" placeholder="github_pat_…"></label>
+      <h3>كلمات المرور</h3>
+      <p class="hint">التغيير يسري خلال دقيقة أو دقيقتين. من دخل قبل التغيير وفعّل «تذكّرني» يبقى داخلًا على جهازه حتى يخرج.</p>
+      <div class="secgrid">${pwBox('editor', 'كلمة مرورك (المحرِّر)')}${pwBox('sheikh', 'كلمة مرور الشيخ')}</div>
+    </div>
+    <div class="ed-sec">
+      <h3>مفتاح GitHub</h3>
+      <p class="hint">المستودع: <code>${esc(SES.owner)}/${esc(SES.repo)}</code> — المفتاح محفوظ مشفّرًا. جدّده هنا قبل انتهاء صلاحيته.</p>
+      <div class="workrow" style="margin-top:0"><input dir="ltr" type="password" id="newToken" placeholder="github_pat_… (مفتاح جديد)" autocomplete="off" style="flex:1;min-width:220px"><button class="btn sm" data-act="sec-token">حفظ المفتاح الجديد</button></div>
+    </div>
+    <div class="ed-sec">
+      <h3>نسخة احتياطية</h3>
+      <div class="workrow" style="margin-top:6px">
+        <button class="btn sm" data-act="download">تنزيل نسخة (JSON)</button>
+        <label class="btn sm ghost">استعادة من نسخة<input type="file" accept=".json,application/json" data-file="import" hidden></label>
       </div>
-      <div class="workrow"><button class="btn" data-act="test-gh">اختبار الاتصال</button><button class="btn ghost danger sm" data-act="forget-gh">مسح المفتاح من هذا الجهاز</button></div>
-      <details class="howto"><summary>كيف أُنشئ المفتاح؟ (مرة واحدة)</summary><ol>
-        <li>افتح في GitHub: Settings ← Developer settings ← Personal access tokens ← <b>Fine-grained tokens</b> ← Generate new token.</li>
-        <li>في Repository access اختر <b>Only select repositories</b> ثم اختر مستودع هذه الصفحة وحده.</li>
-        <li>في Permissions ← Repository permissions اجعل <b>Contents</b> على <b>Read and write</b>.</li>
-        <li>اختر مدة الصلاحية، ثم انسخ المفتاح والصقه في الخانة أعلاه بنفسك.</li>
-      </ol></details>
     </div>`;
 }
 
 /* ---------- item editor (dialog) ---------- */
-function openItem(pid, iid) { UI.modal = { pid, iid }; drawModal(); const d = $('#dlg'); if (!d.open) d.showModal(); }
+function openItem(pid, iid) { UI.modal = { type: 'item', pid, iid }; drawModal(); const d = $('#dlg'); if (!d.open) d.showModal(); }
 function drawModal() {
   const p = findP(UI.modal.pid), i = p && p.items.find(x => x.id === UI.modal.iid);
   if (!i) return $('#dlg').close();
@@ -538,216 +958,236 @@ function drawModal() {
   </form>`;
 }
 
-/* ---------- mutations ---------- */
-function setStage(p, i, s, st) {
-  if (s.status === st) return;
+/* ---------- mutations (كلها بالمعرّفات لتُعاد على أحدث نسخة) ---------- */
+function setStage(d, pid, iid, sid, st, m) {
+  const { p, i, s } = find(d, pid, iid, sid);
+  if (!s || s.status === st) return;
   const was = s.status;
   s.status = st;
   if (st === 'done') {
-    if (!s.date) s.date = today();
-    DATA.log.unshift({ id: uid(), date: new Date().toISOString(), pid: p.id, iid: i.id, sid: s.id, project: p.name, item: i.name, stage: s.name });
-    DATA.log = DATA.log.slice(0, 300);
+    if (!s.date) s.date = m.day;
+    d.log = d.log.filter(l => l.sid !== sid);
+    d.log.unshift({ id: m.logId, date: m.now, pid, iid, sid, project: p.name, item: i.name, stage: s.name });
+    d.log = d.log.slice(0, 300);
   } else if (was === 'done') {
-    s.date = '';
-    DATA.log = DATA.log.filter(l => l.sid !== s.id);
+    s.date = ''; d.log = d.log.filter(l => l.sid !== sid);
   }
-  if (st === 'doing') p.currentItemId = i.id;
+  if (st === 'doing') p.currentItemId = iid;
 }
-function ctx(el) {
-  const p = findP(el.dataset.pid);
-  const i = p && p.items.find(x => x.id === el.dataset.iid);
-  const s = i && i.stages.find(x => x.id === el.dataset.sid);
-  return { p, i, s };
-}
-function rerenderAdmin() {
-  const a = $('.aed')?.scrollTop, b = $('.alist')?.scrollTop;
-  render();
-  if ($('.aed')) $('.aed').scrollTop = a || 0;
-  if ($('.alist')) $('.alist').scrollTop = b || 0;
+const meta = () => ({ logId: uid(), now: nowIso(), day: today() });
+function moveIn(arr, id, dir) {
+  const k = arr.findIndex(x => x.id === id), j = k + dir;
+  if (k < 0 || j < 0 || j >= arr.length) return;
+  [arr[k], arr[j]] = [arr[j], arr[k]];
 }
 function addProject() {
   const inp = $('#newProject'), name = inp?.value.trim();
   if (!name) { inp?.focus(); return toast('اكتب اسم المشروع أولًا'); }
-  const p = { id: uid(), name, desc: '', status: 'queued', currentItemId: null, items: [] };
-  DATA.projects.push(p); UI.adminSel = p.id; commit(); rerenderAdmin();
+  const id = uid();
+  UI.adminSel = id;
+  mutate(d => { if (!d.projects.some(x => x.id === id)) d.projects.push({ id, name, desc: '', status: 'queued', currentItemId: null, items: [] }); });
+  renderKeep();
   setTimeout(() => $('#newItems')?.focus(), 50);
 }
-function moveIn(arr, x, d) {
-  const k = arr.indexOf(x), j = k + d;
-  if (k < 0 || j < 0 || j >= arr.length) return;
-  [arr[k], arr[j]] = [arr[j], arr[k]];
-}
 
-/* ---------- publish ---------- */
-const b64 = s => { const bytes = new TextEncoder().encode(s); let bin = ''; for (let k = 0; k < bytes.length; k += 0x8000) bin += String.fromCharCode(...bytes.subarray(k, k + 0x8000)); return btoa(bin); };
-async function ghError(r) {
-  let m = ''; try { m = (await r.json()).message || ''; } catch { }
-  return ({ 401: 'المفتاح غير صحيح أو انتهت صلاحيته', 403: 'المفتاح لا يملك صلاحية الكتابة (Contents: Read and write)', 404: 'المستودع أو الفرع غير موجود، أو المفتاح لا يصل إليه', 409: 'تعارض مع نسخة أحدث — أعد المحاولة', 422: 'بيانات غير مقبولة: ' + m }[r.status]) || `خطأ ${r.status} ${m}`;
-}
-async function publish() {
-  const g = getGH();
-  if (!g.owner || !g.repo || !g.token) {
-    toast('أكمل بيانات الربط بـ GitHub أولًا — أو نزّل data.json وارفعه بنفسك', 'err');
-    UI.adminSel = 'settings'; location.hash = '#/admin'; render(); return;
-  }
-  if (UI.busy) return;
-  UI.busy = true; if (route().name === 'admin') rerenderAdmin();
-  const out = { ...DATA, updated: new Date().toISOString() };
-  try {
-    const api = `https://api.github.com/repos/${encodeURIComponent(g.owner)}/${encodeURIComponent(g.repo)}/contents/${g.path.split('/').map(encodeURIComponent).join('/')}`;
-    const H = { Authorization: 'Bearer ' + g.token, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' };
-    let sha;
-    const r0 = await fetch(`${api}?ref=${encodeURIComponent(g.branch)}`, { headers: H, cache: 'no-store' });
-    if (r0.ok) sha = (await r0.json()).sha; else if (r0.status !== 404) throw new Error(await ghError(r0));
-    const r = await fetch(api, {
-      method: 'PUT', headers: H,
-      body: JSON.stringify({ message: 'تحديث المتابعة — ' + new Date().toLocaleString('ar-EG'), content: b64(JSON.stringify(out, null, 2)), branch: g.branch, ...(sha ? { sha } : {}) }),
-    });
-    if (!r.ok) throw new Error(await ghError(r));
-    DATA = out;
-    localStorage.setItem(K_PUB, JSON.stringify(out));
-    localStorage.removeItem(K_DRAFT);
-    toast('تم النشر ✓ — يظهر للشيخ خلال دقيقة أو دقيقتين', 'ok');
-  } catch (e) {
-    toast('تعذّر النشر: ' + (e.message === 'Failed to fetch' ? 'لا يوجد اتصال بالإنترنت' : e.message), 'err');
-  } finally {
-    UI.busy = false; render();
-  }
-}
-async function testGH() {
-  const g = getGH();
-  if (!g.owner || !g.repo || !g.token) return toast('املأ الحساب والمستودع والمفتاح أولًا', 'err');
-  try {
-    const r = await fetch(`https://api.github.com/repos/${encodeURIComponent(g.owner)}/${encodeURIComponent(g.repo)}`, { headers: { Authorization: 'Bearer ' + g.token, Accept: 'application/vnd.github+json' }, cache: 'no-store' });
-    if (!r.ok) throw new Error(await ghError(r));
-    const j = await r.json();
-    if (j.permissions && !j.permissions.push) throw new Error('المفتاح يقرأ المستودع لكن لا يملك صلاحية الكتابة');
-    toast(`الاتصال سليم ✓ — المستودع ${j.full_name}${j.private ? ' (خاص)' : ''}`, 'ok');
-  } catch (e) { toast('فشل الاختبار: ' + e.message, 'err'); }
-}
+/* ---------- backup ---------- */
 function download() {
-  const out = { ...DATA, updated: new Date().toISOString() };
   const a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob([JSON.stringify(out, null, 2)], { type: 'application/json' }));
-  a.download = 'data.json'; a.click();
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(DATA, null, 2)], { type: 'application/json' }));
+  a.download = `نسخة-المتابعة-${today()}.json`; a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 2000);
-  toast('نُزِّل الملف — ارفعه مكان data.json في المستودع');
 }
 async function importFile(file) {
   if (!file) return;
   try {
-    const d = JSON.parse(await file.text());
+    const nd = normalize(JSON.parse(await file.text()));
     if (!confirm('سيُستبدل كل ما في الصفحة بمحتوى هذا الملف. متابعة؟')) return;
-    DATA = normalize(d); commit(); UI.adminSel = null; render(); toast('تم الاستيراد ✓', 'ok');
-  } catch { toast('الملف ليس JSON صالحًا', 'err'); }
+    mutate(d => { Object.keys(d).forEach(k => delete d[k]); Object.assign(d, JSON.parse(JSON.stringify(nd))); });
+    UI.adminSel = null; renderKeep(); toast('تمت الاستعادة ✓', 'ok');
+  } catch { toast('الملف ليس نسخة صالحة', 'err'); }
 }
 
 /* ---------- events ---------- */
 async function onClick(e) {
   const el = e.target.closest('[data-act]');
   if (!el || el.disabled) return;
-  const a = el.dataset.act;
-  const { p, i, s } = ctx(el);
+  const a = el.dataset.act, { pid, iid, sid, id } = el.dataset;
   switch (a) {
     case 'pg': return turnPage(el.dataset.key, +el.dataset.d);
     case 'pgto': return turnPage(el.dataset.key, 0, +el.dataset.p);
     case 'hero': UI.hero = +el.dataset.i; return render();
     case 'filter': UI.filter = el.dataset.f; return render();
-    case 'publish': return publish();
-    case 'download': return download();
-    case 'test-gh': return testGH();
-    case 'forget-gh': { const g = getGH(); g.token = ''; setGH(g); toast('مُسح المفتاح من هذا الجهاز'); return rerenderAdmin(); }
-    case 'discard':
-      if (!confirm('ستُحذف كل التعديلات غير المنشورة ويعود العرض للنسخة المنشورة. متابعة؟')) return;
-      localStorage.removeItem(K_DRAFT); await loadData(); return render();
-    case 'asel': UI.adminSel = el.dataset.id; return rerenderAdmin();
+    case 'dfilter': UI.dfilter = el.dataset.f; return render();
+    case 'logout':
+      if (SYNC.pending.length && !confirm('هناك تعديلات لم تُحفظ بعد. الخروج الآن؟')) return;
+      return logout();
+    case 'retry': return kick();
+    case 'compose': return openCompose({ pid, iid, focus: el.dataset.focus === '1' });
+    case 'send-dir': return sendDirective();
+    case 'dreply': return openReply(id);
+    case 'save-reply': {
+      const text = $('#rText').value.trim(), when = nowIso();
+      $('#dlg').close();
+      mutate(d => { const x = d.directives.find(y => y.id === id); if (x) { x.reply = text; x.replyDate = when; if (x.status === 'new') x.status = 'seen'; } });
+      return softRender();
+    }
+    case 'dstatus': {
+      const s = el.dataset.s, when = nowIso();
+      mutate(d => { const x = d.directives.find(y => y.id === id); if (x) { x.status = s; x.doneDate = s === 'done' ? when : ''; } });
+      return softRender();
+    }
+    case 'dfocus': {
+      const x = DATA.directives.find(y => y.id === id); if (!x) return;
+      const when = nowIso();
+      mutate(d => {
+        const y = d.directives.find(z => z.id === id); if (!y) return;
+        const p = d.projects.find(q => q.id === y.pid);
+        if (p) { p.status = 'active'; if (y.iid && p.items.some(i => i.id === y.iid)) p.currentItemId = y.iid; }
+        y.status = 'done'; y.doneDate = when;
+      });
+      toast('بدأ العمل عليه ✓ — ظهر للشيخ في الرئيسية', 'ok');
+      return softRender();
+    }
+    case 'ddel':
+      if (!confirm('حذف هذا التوجيه؟')) return;
+      mutate(d => { d.directives = d.directives.filter(y => y.id !== id); });
+      return softRender();
+    case 'goto-admin': UI.adminSel = pid; location.hash = '#/admin'; return;
+    case 'asel': UI.adminSel = id; return renderKeep();
     case 'add-project': return addProject();
+    case 'download': return download();
+    case 'sec-pw': {
+      const role = el.dataset.role, p1 = $(`#pw-${role}-1`).value, p2 = $(`#pw-${role}-2`).value;
+      if (p1.length < 6) return toast('كلمة المرور ٦ أحرف على الأقل', 'err');
+      if (p1 !== p2) return toast('التأكيد غير مطابق', 'err');
+      el.disabled = true;
+      try {
+        await updateKeys(async k => { const v = await makeVault(role, p1, SES.k); k.vaults = (k.vaults || []).filter(x => x.role !== role).concat(v); });
+        $(`#pw-${role}-1`).value = $(`#pw-${role}-2`).value = '';
+        toast(`تم تغيير ${role === 'editor' ? 'كلمة مرورك' : 'كلمة مرور الشيخ'} ✓`, 'ok');
+      } catch (er) { toast('تعذّر التغيير: ' + er.message, 'err'); }
+      el.disabled = false; return;
+    }
+    case 'sec-token': {
+      const t = $('#newToken').value.trim(); if (!t) return toast('الصق المفتاح الجديد أولًا', 'err');
+      el.disabled = true;
+      try { await replaceToken(t); $('#newToken').value = ''; toast('تم حفظ المفتاح الجديد ✓', 'ok'); }
+      catch (er) { toast('تعذّر الحفظ: ' + er.message, 'err'); }
+      el.disabled = false; return;
+    }
   }
-  if (!p) return;
+  if (!isEditor() || !pid) return;
+  const P_ = findP(pid); if (!P_) return;
   switch (a) {
-    case 'pstatus':
-      p.status = el.dataset.s;
-      if (p.status === 'active') toast(`«${p.name}» يظهر الآن في الرئيسية كمشروع جارٍ`);
+    case 'pstatus': {
+      const s = el.dataset.s;
+      mutate(d => { const { p } = find(d, pid); if (p) p.status = s; });
+      if (s === 'active') toast(`«${P_.name}» يظهر الآن في الرئيسية كمشروع جارٍ`);
       break;
+    }
     case 'del-project':
-      if (!confirm(`حذف مشروع «${p.name}» بكل فيديوهاته؟ (يمكن التراجع بـ «تجاهل التعديلات» ما دمت لم تنشر)`)) return;
-      DATA.projects = DATA.projects.filter(x => x !== p); UI.adminSel = null; break;
+      if (!confirm(`حذف مشروع «${P_.name}» بكل فيديوهاته نهائيًا؟`)) return;
+      UI.adminSel = null;
+      mutate(d => { d.projects = d.projects.filter(x => x.id !== pid); d.log = d.log.filter(l => l.pid !== pid); });
+      break;
     case 'add-items': {
       const names = ($('#newItems')?.value || '').split('\n').map(x => x.trim()).filter(Boolean);
       if (!names.length) { $('#newItems')?.focus(); return toast('اكتب اسم الفيديو أولًا'); }
-      names.forEach(name => p.items.push({ id: uid(), name, note: '', stages: newStages() }));
+      const items = names.map(name => ({ id: uid(), name, sids: Array.from({ length: 30 }, uid) }));
+      mutate(d => { const { p } = find(d, pid); if (!p) return; items.forEach(it => { if (!p.items.some(x => x.id === it.id)) p.items.push({ id: it.id, name: it.name, note: '', stages: newStages(d, it.sids) }); }); });
       break;
     }
-    case 'cycle': if (s) setStage(p, i, s, NEXT_STATUS[s.status]); break;
-    case 'set-current': p.currentItemId = p.currentItemId === i.id ? null : i.id; break;
-    case 'move': moveIn(p.items, i, +el.dataset.d); break;
-    case 'del-item':
-      if (!confirm(`حذف «${i.name}»؟`)) return;
-      p.items = p.items.filter(x => x !== i); DATA.log = DATA.log.filter(l => l.iid !== i.id); break;
-    case 'edit-item': return openItem(p.id, i.id);
-    case 'sadd': i.stages.push({ id: uid(), name: 'مرحلة جديدة', status: 'todo', date: '', note: '' }); commit(); return drawModal();
-    case 'sdel': i.stages = i.stages.filter(x => x !== s); DATA.log = DATA.log.filter(l => l.sid !== s.id); commit(); return drawModal();
-    case 'smove': moveIn(i.stages, s, +el.dataset.d); commit(); return drawModal();
-    case 'sreset':
+    case 'cycle': {
+      const { s } = find(DATA, pid, iid, sid); if (!s) return;
+      const st = NEXT_STATUS[s.status], m = meta();
+      mutate(d => setStage(d, pid, iid, sid, st, m));
+      break;
+    }
+    case 'set-current': {
+      const val = P_.currentItemId === iid ? null : iid;
+      mutate(d => { const { p } = find(d, pid); if (p) p.currentItemId = val; });
+      break;
+    }
+    case 'move': { const dir = +el.dataset.d; mutate(d => { const { p } = find(d, pid); if (p) moveIn(p.items, iid, dir); }); break; }
+    case 'del-item': {
+      const it = P_.items.find(x => x.id === iid);
+      if (!confirm(`حذف «${it?.name}»؟`)) return;
+      mutate(d => { const { p } = find(d, pid); if (p) p.items = p.items.filter(x => x.id !== iid); d.log = d.log.filter(l => l.iid !== iid); });
+      break;
+    }
+    case 'edit-item': return openItem(pid, iid);
+    case 'sadd': { const nid = uid(); mutate(d => { const { i } = find(d, pid, iid); if (i && !i.stages.some(x => x.id === nid)) i.stages.push({ id: nid, name: 'مرحلة جديدة', status: 'todo', date: '', note: '' }); }); return drawModal(); }
+    case 'sdel': mutate(d => { const { i } = find(d, pid, iid); if (i) i.stages = i.stages.filter(x => x.id !== sid); d.log = d.log.filter(l => l.sid !== sid); }); return drawModal();
+    case 'smove': { const dir = +el.dataset.d; mutate(d => { const { i } = find(d, pid, iid); if (i) moveIn(i.stages, sid, dir); }); return drawModal(); }
+    case 'sreset': {
       if (!confirm('ستُستبدل مراحل هذا الفيديو بالمراحل الافتراضية وتضيع حالاتها. متابعة؟')) return;
-      DATA.log = DATA.log.filter(l => l.iid !== i.id); i.stages = newStages(); commit(); return drawModal();
+      const sids = Array.from({ length: 30 }, uid);
+      mutate(d => { const { i } = find(d, pid, iid); if (!i) return; d.log = d.log.filter(l => l.iid !== iid); i.stages = newStages(d, sids); });
+      return drawModal();
+    }
     default: return;
   }
-  commit(); rerenderAdmin();
+  renderKeep();
 }
 
 function onChange(e) {
   const t = e.target;
+  if (t.id === 'dProj') { $('#dItem').innerHTML = itemOptions(t.value, null); return; }
   if (t.dataset.file === 'import') { importFile(t.files[0]); t.value = ''; return; }
-  const b = t.dataset.bind; if (!b) return;
+  const b = t.dataset.bind; if (!b || !isEditor()) return;
   const [kind, field] = b.split('.');
-  const val = t.value;
-  if (kind === 'gh') { const g = getGH(); g[field] = val.trim(); setGH(g); toast('حُفظ على هذا الجهاز'); return; }
-  if (kind === 'site') DATA.site[field] = val;
-  else if (kind === 'tpl') DATA.stageTemplate = val.split('\n').map(x => x.trim()).filter(Boolean);
-  else {
-    const { p, i, s } = ctx(t);
-    if (kind === 'p' && p) { p[field] = val; if (field === 'name') { const sp = $('.aitem.on span'); if (sp) sp.textContent = val; } }
-    else if (kind === 'i' && i) i[field] = val;
-    else if (kind === 's' && s) {
-      if (field === 'status') { setStage(p, i, s, val); commit(); return drawModal(); }
-      s[field] = val;
-    }
+  const val = t.value, { pid, iid, sid } = t.dataset;
+  if (kind === 'site') mutate(d => { d.site[field] = val; });
+  else if (kind === 'tpl') { const tpl = val.split('\n').map(x => x.trim()).filter(Boolean); if (tpl.length) mutate(d => { d.stageTemplate = tpl; }); }
+  else if (kind === 'p') { mutate(d => { const { p } = find(d, pid); if (p) p[field] = val; }); if (field === 'name') { const sp = $('.aitem.on span'); if (sp) sp.textContent = val; } }
+  else if (kind === 'i') mutate(d => { const { i } = find(d, pid, iid); if (i) i[field] = val; });
+  else if (kind === 's') {
+    if (field === 'status') { const m = meta(); mutate(d => setStage(d, pid, iid, sid, val, m)); return drawModal(); }
+    mutate(d => { const { s } = find(d, pid, iid, sid); if (s) s[field] = val; });
   }
-  commit();
-  if (route().name !== 'admin') render();
-  else { const db = $('.admin-bar p'); if (db) db.innerHTML = '<span class="warn">● تعديلات غير منشورة — محفوظة على هذا الجهاز فقط</span>'; }
+}
+
+async function onSubmit(e) {
+  const f = e.target;
+  if (f.id === 'loginForm') { e.preventDefault(); return doLogin(); }
+  if (f.id === 'setupForm') { e.preventDefault(); return doSetup(); }
+  if (f.id === 'tokenForm') {
+    e.preventDefault();
+    const btn = $('#tokenBtn'); btn.disabled = true;
+    try { await replaceToken($('#newToken').value.trim()); await enterApp(); toast('تم حفظ المفتاح الجديد ✓', 'ok'); }
+    catch (er) { $('#gateErr').textContent = er.message; btn.disabled = false; }
+  }
 }
 
 function onKey(e) {
-  const tag = e.target.tagName;
-  if (e.key === 'Enter' && e.target.dataset.enter === 'add-project') { e.preventDefault(); return addProject(); }
-  if (/INPUT|TEXTAREA|SELECT/.test(tag) || $('#dlg').open) return;
-  const r = route();
-  // في الواجهة العربية: السهم الأيسر = التالي، والأيمن = السابق
+  if (e.key === 'Enter' && e.target.dataset?.enter === 'add-project') { e.preventDefault(); return addProject(); }
+  if (!SES || /INPUT|TEXTAREA|SELECT/.test(e.target.tagName) || $('#dlg').open) return;
   if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
-    const d = e.key === 'ArrowLeft' ? 1 : -1;
-    if (r.name === 'item' && UI.itemNav) { const go = d > 0 ? UI.itemNav.next : UI.itemNav.prev; if (go) location.hash = go; return; }
+    const d = e.key === 'ArrowLeft' ? 1 : -1;  // في الواجهة العربية: الأيسر = التالي
+    if (route().name === 'item' && UI.itemNav) { const go = d > 0 ? UI.itemNav.next : UI.itemNav.prev; if (go) location.hash = go; return; }
     if (UI.mainKey) turnPage(UI.mainKey, d);
   }
 }
 
 /* ---------- boot ---------- */
 async function boot() {
-  window.addEventListener('hashchange', () => { $('#dlg').open && $('#dlg').close(); render(); });
+  window.addEventListener('hashchange', () => { if ($('#dlg').open) $('#dlg').close(); render(); });
   window.addEventListener('resize', debounce(() => Object.values(UI.drawers).forEach(f => f()), 120));
+  window.addEventListener('beforeunload', e => { if (SYNC.pending.length || SYNC.running) { e.preventDefault(); e.returnValue = ''; } });
   document.addEventListener('click', onClick);
   document.addEventListener('change', onChange);
+  document.addEventListener('submit', onSubmit);
   document.addEventListener('keydown', onKey);
-  $('#dlg').addEventListener('close', () => { UI.modal = null; if (route().name === 'admin') rerenderAdmin(); });
-  await loadData();
-  render();
+  document.addEventListener('focusout', () => setTimeout(() => { if (UI.dirty && !$('#dlg').open && !document.activeElement?.matches('input,textarea,select')) renderKeep(); }, 0));
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) poll(); });
+  $('#dlg').addEventListener('close', () => { UI.modal = null; if (UI.dirty || route().name === 'admin') renderKeep(); });
+  if (!window.crypto?.subtle) return lock('<div class="hero-empty"><h2>المتصفح غير مدعوم</h2><p>افتح الصفحة من رابطها على https.</p></div>');
+  const s = readLS(K_SESSION) || (() => { try { return JSON.parse(sessionStorage.getItem(K_SESSION)); } catch { return null; } })();
+  if (s && s.k && s.token) {
+    try { CK = await importK(s.k); SES = s; } catch { SES = null; }
+  }
+  if (SES) await enterApp(); else await showGate();
   if (document.fonts?.ready) document.fonts.ready.then(() => Object.values(UI.drawers).forEach(f => f()));
-  // تحديث تلقائي للشيخ كل ٥ دقائق إن نُشر جديد
-  setInterval(async () => {
-    if (hasDraft() || route().name === 'admin' || $('#dlg').open) return;
-    const d = await fetchPublished();
-    if (d && d.updated && d.updated > (DATA.updated || '')) { DATA = d; render(); }
-  }, 5 * 60 * 1000);
+  setInterval(poll, 40 * 1000);
 }
 boot();

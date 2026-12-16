@@ -11,7 +11,7 @@
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@300;400;500;600;700&family=Amiri:wght@700&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="styles.css">
 </head>
-<body>
+<body class="locked">
 <header class="top">
   <a class="brand" href="#/">
     <span class="mark" aria-hidden="true">
@@ -19,19 +19,10 @@
     </span>
     <span class="brand-t"><b id="siteTitle">متابعة المشاريع</b><small id="siteSub"></small></span>
   </a>
-  <nav class="tabs" aria-label="التنقل">
-    <a href="#/" data-nav="home">الرئيسية</a>
-    <a href="#/projects" data-nav="projects">المشاريع</a>
-    <a href="#/log" data-nav="log">سجل الإنجاز</a>
-  </nav>
-  <div class="top-end">
-    <span class="meta" id="updated"></span>
-    <a href="#/admin" class="gear" id="gear" title="لوحة التحرير" hidden>
-      <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Z"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/></svg>
-    </a>
-  </div>
+  <nav class="tabs" id="nav" aria-label="التنقل"></nav>
+  <div class="top-end" id="topEnd"></div>
 </header>
-<div id="draftBar" class="draftbar" hidden></div>
+<div id="noticeBar" class="noticebar" hidden></div>
 <main id="view" aria-live="polite"><div class="loading">جارٍ التحميل…</div></main>
 <dialog id="dlg"></dialog>
 <div id="toast" role="status"></div>
