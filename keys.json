@@ -1,0 +1,24 @@
+{
+ "v": 2,
+ "title": "متابعة المشاريع",
+ "vaults": [
+  {
+   "role": "editor",
+   "salt": "6DY5/r5PIbrg0rvB+dWKew==",
+   "iter": 310000,
+   "iv": "oUA/B6uy/gtCJ14d",
+   "ct": "+xMwQvzvfVEvQxpBzKpVkPclPsTQawFRrKFiePB4TJXj8L4/BzGR1N07lW+GN+w6aa78fmdW98p7ZbFzrvvBeLGfFHJjtSqH1PULpSAPcFgutJNn"
+  },
+  {
+   "role": "sheikh",
+   "salt": "WYwiZkC+vYxB0u4rRqxwpQ==",
+   "iter": 310000,
+   "iv": "/wocTqcQH3zODuvT",
+   "ct": "B+WKiLaZ9aHrblZpMURS3Ho3Mq+LiKsyjBzidyGGsKLz9ypHGcZ1BGUYRnGjTzXKtoKngkit0lmBx7uZA7EM9CJoL8dzQdpU5KG99C+F98l+7V0b"
+  }
+ ],
+ "secret": {
+  "iv": "9qm2q6HUzIz3XY1m",
+  "ct": "tzjsFslth0FI1PrOOlVeYx6pj9rTNsl1o771IIWdQRN/O1w/l5/iq9N66Fd3EhzKkMrFxJxSfovfAzsiNT+tW71oNt4GIjjQ1c9dVwXR6wMiML/XB/j2rFQxIIh9eWJFb6tbdTUk4EuUylMM39KYGxLd9biDtFqRaSv6Ta2bNn2SN884e0p1YHDWuKIooeNTesTP8wVo7zoz1KuHZMd8vT4rjeI0vw1FjifBinDEiXA6r8l42rt6qwjdh7pUUhaCsJNrujRmVgTcR+6M8m4j"
+ }
+}
