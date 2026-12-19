@@ -490,3 +490,78 @@ body.locked .brand{pointer-events:none}
   .lv-row{flex-wrap:wrap}
   .lv-row input{flex-basis:calc(100% - 50px)}
 }
+
+/* ===== الرئيسية: المشاريع تحت كل مشروع كبير + جدول اليوم ===== */
+.home2{flex:1;min-height:0;display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:16px}
+.secs{display:flex;flex-direction:column;gap:12px;min-height:0}
+.scard{display:flex;flex-direction:column;gap:8px;padding:16px 18px;min-width:0;overflow:hidden}
+.sc-h{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.sc-h h3{font-family:'Amiri',serif;font-size:22px;color:var(--navy);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sc-h a:hover h3{color:var(--teal)}
+.sc-p{font-weight:700;color:var(--teal);font-size:18px}
+.sc-list{display:flex;flex-direction:column;gap:6px;margin-top:4px;min-height:0}
+.sc-row{display:grid;grid-template-columns:minmax(0,1fr) auto 46px;grid-template-rows:auto 6px;column-gap:8px;row-gap:5px;align-items:center;padding:7px 10px;border-radius:11px;background:#FAF7F0;border:1px solid var(--line2);transition:.15s}
+.sc-row:hover{border-color:var(--teal2);background:#fff}
+.sc-row .bar{grid-column:1/-1;height:5px}
+.sc-n{font-size:14.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sc-pct{font-size:13px;font-weight:700;color:var(--navy);text-align:left}
+.sc-more{font-size:13px;color:var(--teal);margin-top:auto}
+.sc-more:hover{text-decoration:underline}
+.tcard{display:flex;flex-direction:column;padding:16px 18px 10px;min-height:0}
+.tc-date{margin:-4px 0 8px;color:var(--muted);font-size:13.5px}
+.tc-prog{display:flex;flex-direction:column;gap:6px;margin-bottom:10px;font-size:13.5px;color:var(--muted)}
+.tc-prog b{color:var(--teal)}
+.tcard .paged{flex:1;min-height:0}
+.tmini{display:flex;align-items:center;gap:10px;padding:6px 8px;border-radius:10px;min-width:0}
+.tmini:hover{background:#FAF7F0}
+.tmini div{display:flex;flex-direction:column;min-width:0;line-height:1.4}
+.tmini b{font-size:13.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tmini small{font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tmini.done b{color:var(--muted);text-decoration:line-through}
+.tck{width:30px;height:30px;flex:none;border-radius:9px;border:2px solid #CFC4AE;background:#fff;display:grid;place-items:center;font-size:16px;font-weight:700;color:#fff;padding:0;cursor:default}
+button.tck{cursor:pointer}
+button.tck:hover{border-color:var(--teal2)}
+.tck.sm{width:22px;height:22px;border-radius:7px;font-size:12px}
+.done>.tck,.tmini.done .tck{background:var(--teal);border-color:var(--teal)}
+.tck.pct{width:auto;min-width:46px;padding:0 6px;font-size:12px;color:var(--teal);border-color:var(--teal-l)}
+/* صفحة جدول اليوم */
+.today-h{display:flex;align-items:center;gap:20px;padding:14px 20px;flex:none;flex-wrap:wrap}
+.th-nav{display:flex;align-items:center;gap:12px}
+.th-sp{width:38px}
+.th-t h2{font-family:'Amiri',serif;font-size:28px;color:var(--navy);line-height:1.2}
+.th-t p{margin:0;color:var(--muted);font-size:14px}
+.th-prog{flex:1;min-width:180px;display:flex;flex-direction:column;gap:6px;font-size:14px;color:var(--muted)}
+.th-prog b{color:var(--teal);font-size:17px}
+.trow{display:flex;align-items:center;gap:12px;background:var(--paper);border:1px solid var(--line);border-radius:14px;padding:10px 14px;min-width:0}
+.trow.done{background:#F4FAF8;border-color:#CFE8E0}
+.tmain{flex:1;min-width:0;display:flex;flex-direction:column;line-height:1.45}
+.tmain b{font-size:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tmain small{font-size:12.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tmain:hover b{color:var(--teal)}
+.trow.done .tmain b{color:var(--muted);text-decoration:line-through}
+.tag-carry{font-size:11.5px;background:var(--gold-l);color:#7D5813;border-radius:99px;padding:2px 10px;white-space:nowrap}
+/* نافذة الاختيار */
+.pk-tree{max-height:min(52vh,460px);overflow:auto;border:1px solid var(--line);border-radius:12px;padding:8px;background:#fff;display:flex;flex-direction:column;gap:2px}
+.pk-g{font-weight:700;color:var(--navy);font-size:14px;padding:6px 8px 2px;padding-inline-start:calc(8px + var(--d) * 18px)}
+.pk-l{display:flex;align-items:center;gap:9px;padding:6px 8px;border-radius:8px;cursor:pointer;padding-inline-start:calc(8px + var(--d) * 18px)}
+.pk-l:hover{background:#F6F2E9}
+.pk-l input{width:18px;height:18px;accent-color:var(--teal)}
+.pk-l small{margin-inline-start:auto;color:var(--muted);font-size:12px}
+.pk-l.dn span{color:var(--muted);text-decoration:line-through}
+/* الإدارة: المشاريع الكبيرة */
+.agrp{display:flex;flex-direction:column;gap:2px;margin-bottom:6px}
+.aitem.asec span{font-weight:700;color:var(--navy)}
+.aitem.asec small{color:var(--muted);font-size:12px}
+.aitem.sub{padding-inline-start:26px;font-size:13.5px}
+.asec-x{font-size:12.5px;color:var(--muted);padding:6px 10px 2px}
+.lv-name{flex:1;min-width:0;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sec-pick select{margin-inline-start:4px;padding:4px 8px;border-radius:8px}
+@media (max-width:860px){
+  .home2{display:flex;flex-direction:column}
+  .secs .paged{height:620px;flex:none}
+  .tcard .paged{height:280px;flex:none}
+  .today-h{gap:12px}
+  .tag-carry{display:none}
+}
+.ed-h .title-in{flex:1;min-width:0;width:auto}
+@media (max-width:860px){.home2 .tcard{order:-1}}
