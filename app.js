@@ -211,6 +211,7 @@ function normNode(i) {
   return {
     id: String(i.id || uid()), name: i.name || '', note: i.note || '',
     status: SSTATUS[i.status] ? i.status : 'todo',
+    kind: i.kind === 'project' || i.kind === 'task' ? i.kind : (ch.length ? 'project' : 'task'),
     stages: [],
     children: ch.map(normNode),
   };
@@ -780,7 +781,7 @@ function drawPick() {
     taskPick = `<label class="pk-l ${dn ? 'dn' : ''}" style="--d:0"><input type="checkbox" data-pk="${key}" ${inn || UI.pick.has(key) ? 'checked' : ''} ${inn || dn ? 'disabled' : ''}><span>${esc(p.name)}</span><small>${inn ? 'في الجدول' : dn ? '✓ تمّت' : 'مهمة'}</small></label>`;
   }
   const rows = (list, dp) => list.map(n => {
-    if (isGroup(n)) return `<div class="pk-g" style="--d:${dp}">${esc(n.name)}</div>${rows(kids(n), dp + 1)}`;
+    if (isGroup(n) || n.kind === 'project') return `<div class="pk-g" style="--d:${dp}">${esc(n.name)}</div>${rows(kids(n), dp + 1)}`;
     const key = p.id + ':' + n.id, inn = inDay.has(key), dn = nodeDone(n);
     return `<label class="pk-l ${dn ? 'dn' : ''}" style="--d:${dp}"><input type="checkbox" data-pk="${key}" ${inn || UI.pick.has(key) ? 'checked' : ''} ${inn || dn ? 'disabled' : ''}><span>${esc(n.name)}</span>${inn ? '<small>في الجدول</small>' : dn ? '<small>✓ تمّت</small>' : ''}</label>`;
   }).join('');
@@ -1087,14 +1088,14 @@ function sectionEd(sid) {
   const row = (p, k) => isTask(p)
     ? `<div class="lv-row is-task">
         <span class="inum">${num(k + 1)}</span>
-        <span class="kind-tag t">مهمة</span>
+        <button class="kind-tag t" data-act="pkind" data-pid="${p.id}" title="اضغط للتحويل إلى مشروع">مهمة</button>
         <input data-bind="p.name" data-pid="${p.id}" value="${esc(p.name)}" aria-label="اسم المهمة">
         <button class="chip ${p.status === 'done' ? 'done' : p.status === 'active' ? 'doing' : 'todo'}" data-act="ptick" data-pid="${p.id}" title="اضغط لتغيير الحالة">${p.status === 'done' ? '✓ تمّت' : p.status === 'active' ? '● جارية' : 'لم تبدأ'}</button>
         <button class="ico danger" data-act="del-project" data-pid="${p.id}" title="حذف">✕</button>
       </div>`
     : `<div class="lv-row">
         <span class="inum">${num(k + 1)}</span>
-        <span class="kind-tag">مشروع</span>
+        <button class="kind-tag" data-act="pkind" data-pid="${p.id}" title="اضغط للتحويل إلى مهمة">مشروع</button>
         <span class="lv-name">${esc(p.name)}</span>
         ${pill(p.status)}
         <span class="lv-pct">${num(P(projectProgress(p)))}٪</span>
@@ -1110,7 +1111,7 @@ function sectionEd(sid) {
       <div class="lv-add"><input id="newProject" placeholder="الاسم" data-enter="add-project" data-sid="${sid}">
         <button class="btn primary" data-act="add-project" data-sid="${sid}" data-kind="project">＋ مشروع</button>
         <button class="btn primary alt" data-act="add-project" data-sid="${sid}" data-kind="task">＋ مهمة</button></div>
-      <p class="hint" style="margin:8px 2px 0">المشروع له محتوى ومراحل بداخله، والمهمة تُعلَّم ✓ مباشرة.</p>
+      <p class="hint" style="margin:8px 2px 0">المشروع يُفتح وتضيف بداخله، والمهمة تُعلَّم ✓ مباشرة. اضغط على كلمة «مشروع» أو «مهمة» في أي سطر لتحويله.</p>
     </div>`;
 }
 function addSection() {
@@ -1147,15 +1148,16 @@ function projectEd(p) {
       </div>
       ${dirs.length ? `<div class="ed-dirs"><h4>📩 توجيهات الشيخ على هذا المشروع</h4>${dirs.map(x => `<div class="ed-dir ${x.priority}"><span class="pill ${PRIO[x.priority].cls}">${PRIO[x.priority].label}</span><span class="t">${esc(x.text)}</span><a href="#/inbox" class="hint" style="margin:0">في صندوق التوجيهات ←</a></div>`).join('')}</div>` : ''}`;
   const rows = list.map((n, k) => {
-    const ids = `data-pid="${p.id}" data-iid="${n.id}"`, c = kids(n).length;
-    const st = c
-      ? `<span class="lv-pct">${num(P(nodeProgress(n)))}٪</span>`
+    const ids = `data-pid="${p.id}" data-iid="${n.id}"`, c = kids(n).length, proj = n.kind === 'project';
+    const kindBtn = `<button class="kind-tag ${proj ? '' : 't'}" data-act="nkind" ${ids} title="اضغط للتحويل إلى ${proj ? 'مهمة' : 'مشروع'}">${proj ? 'مشروع' : 'مهمة'}</button>`;
+    const st = proj
+      ? `<span class="lv-pct">${num(P(nodeProgress(n)))}٪</span><button class="btn sm lv-open" data-act="anode" data-id="${n.id}">فتح${c ? ` (${num(c)})` : ''} ←</button>`
       : `<button class="chip ${n.status}" data-act="cycle-node" ${ids} title="اضغط لتغيير الحالة">${n.status === 'done' ? '✓ تمّت' : n.status === 'doing' ? '● جارية' : 'لم تبدأ'}</button>`;
-    return `<div class="lv-row">
+    return `<div class="lv-row ${proj ? '' : 'is-task'}">
       <span class="inum">${num(k + 1)}</span>
-      <input data-bind="i.name" ${ids} value="${esc(n.name)}" aria-label="اسم المرحلة">
+      ${kindBtn}
+      <input data-bind="i.name" ${ids} value="${esc(n.name)}" aria-label="الاسم">
       ${st}
-      <button class="btn sm lv-open" data-act="anode" data-id="${n.id}">${lvl ? (c ? `مراحل فرعية (${num(c)})` : 'مراحل فرعية') : (c ? `مراحله (${num(c)})` : 'مراحله')} ←</button>
       <button class="ico" data-act="move" ${ids} data-d="-1" title="لأعلى" ${k === 0 ? 'disabled' : ''}>↑</button>
       <button class="ico" data-act="move" ${ids} data-d="1" title="لأسفل" ${k === list.length - 1 ? 'disabled' : ''}>↓</button>
       <button class="ico danger" data-act="del-item" ${ids} title="حذف">✕</button>
@@ -1163,9 +1165,12 @@ function projectEd(p) {
   }).join('');
   return `${l || DATA.sections.some(x => x.id === p.sectionId) ? crumbs : ''}${head}
     <div class="ed-sec">
-      <h4 class="lv-title">${lvl ? `مراحل «${esc(lvl.name)}»` : `محتوى «${esc(p.name)}»`}</h4>
-      <div class="lv-list">${rows || `<p class="hint" style="margin:6px 0">${lvl ? 'لا توجد مراحل بعد.' : 'لم يُضَف شيء بعد.'}</p>`}</div>
-      <div class="lv-add"><input id="newStage" placeholder="${lvl ? 'اسم المرحلة' : 'الاسم'}" data-enter="add-stage" data-pid="${p.id}"><button class="btn primary" data-act="add-stage" data-pid="${p.id}">${lvl ? '＋ إضافة مرحلة' : '＋ إضافة'}</button></div>
+      <h4 class="lv-title">داخل «${esc(lvl ? lvl.name : p.name)}»</h4>
+      <div class="lv-list">${rows || '<p class="hint" style="margin:6px 0">لم يُضَف شيء بعد.</p>'}</div>
+      <div class="lv-add"><input id="newStage" placeholder="الاسم" data-enter="add-stage" data-pid="${p.id}">
+        <button class="btn primary" data-act="add-stage" data-pid="${p.id}" data-kind="project">＋ مشروع</button>
+        <button class="btn primary alt" data-act="add-stage" data-pid="${p.id}" data-kind="task">＋ مهمة</button></div>
+      <p class="hint" style="margin:8px 2px 0">المشروع يُفتح وتضيف بداخله، والمهمة تُعلَّم ✓ مباشرة. اضغط على كلمة «مشروع» أو «مهمة» في أي سطر لتحويله.</p>
     </div>`;
 }
 function settingsEd() {
@@ -1231,20 +1236,23 @@ function moveIn(arr, id, dir) {
 function addProject(sid, kind) {
   const inp = $('#newProject'), name = inp?.value.trim();
   if (!name) { inp?.focus(); return toast('اكتب الاسم أولًا'); }
+  if (!kind) return toast('اختر: «＋ مشروع» أو «＋ مهمة»');
   const id = uid(), k = kind === 'task' ? 'task' : 'project';
   mutate(d => { if (!d.projects.some(x => x.id === id)) d.projects.push({ id, name, desc: '', unit: '', sectionId: sid || '', kind: k, status: 'queued', currentItemId: null, items: [] }); });
   renderKeep();
   setTimeout(() => $('#newProject')?.focus(), 30);
 }
-function addStage(pid) {
+function addStage(pid, kind) {
   const inp = $('#newStage'), name = inp?.value.trim();
-  if (!name) { inp?.focus(); return toast('اكتب اسم المرحلة أولًا'); }
-  const id = uid(), parent = UI.adminNode;
+  if (!name) { inp?.focus(); return toast('اكتب الاسم أولًا'); }
+  if (!kind) return toast('اختر: «＋ مشروع» أو «＋ مهمة»');
+  const id = uid(), parent = UI.adminNode, k = kind === 'project' ? 'project' : 'task';
   mutate(d => {
     const p = d.projects.find(x => x.id === pid); if (!p || locate(p, id)) return;
     const t = parent ? locate(p, parent)?.node : null;
     if (parent && !t) return;
-    (t ? t.children : p.items).push({ id, name, note: '', status: 'todo', stages: [], children: [] });
+    if (t) t.kind = 'project';
+    (t ? t.children : p.items).push({ id, name, note: '', status: 'todo', kind: k, stages: [], children: [] });
   });
   renderKeep();
   setTimeout(() => $('#newStage')?.focus(), 30);
@@ -1369,7 +1377,20 @@ async function onClick(e) {
       UI.adminSel = null;
       mutate(d => { d.projects = d.projects.filter(x => x.id !== pid); d.log = d.log.filter(l => l.pid !== pid); });
       break;
-    case 'add-stage': return addStage(pid);
+    case 'add-stage': return addStage(pid, el.dataset.kind);
+    case 'nkind': {
+      const { i: n0 } = find(DATA, pid, iid); if (!n0) return;
+      if (n0.kind === 'project' && kids(n0).length) return toast('بداخله عناصر — احذفها أولًا لتحويله إلى مهمة', 'err');
+      const k = n0.kind === 'project' ? 'task' : 'project';
+      mutate(d => { const { i } = find(d, pid, iid); if (i && !(k === 'task' && kids(i).length)) i.kind = k; });
+      break;
+    }
+    case 'pkind': {
+      if (!isTask(P_) && P_.items.length) return toast('بداخله محتوى — احذفه أولًا لتحويله إلى مهمة', 'err');
+      const k = isTask(P_) ? 'project' : 'task';
+      mutate(d => { const p = d.projects.find(x => x.id === pid); if (p && !(k === 'task' && p.items.length)) p.kind = k; });
+      break;
+    }
     case 'ptick': {
       const st = { queued: 'active', paused: 'active', active: 'done', done: 'queued' }[P_.status] || 'active', m = meta();
       mutate(d => setTaskStatus(d, pid, st, m));

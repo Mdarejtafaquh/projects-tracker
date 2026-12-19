@@ -206,3 +206,5 @@ dialog{width:fit-content;max-width:96vw}
 .tcard2.done .tck{background:var(--ok);color:#fff}
 .tcard2.done h3{color:var(--mut);text-decoration:line-through}
 @media (max-width:860px){ .lv-add{flex-wrap:wrap} .lv-add input{flex-basis:100%} }
+button.kind-tag{border:0;cursor:pointer;transition:var(--t)}
+button.kind-tag:hover{box-shadow:var(--ex-xs);transform:translateY(-1px)}
