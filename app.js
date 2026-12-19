@@ -344,7 +344,8 @@ function paged(key, el, list, o) {
   const grid = el.children[0], pager = el.children[1];
   const draw = () => {
     if (!el.isConnected) return;
-    const gap = o.gap ?? 12, w = grid.clientWidth, h = grid.clientHeight;
+    const cs = getComputedStyle(grid), px = k => parseFloat(cs[k]) || 0;
+    const gap = o.gap ?? 12, w = grid.clientWidth - px('paddingLeft') - px('paddingRight'), h = grid.clientHeight - px('paddingTop') - px('paddingBottom');
     const cols = o.cols || Math.max(1, Math.floor((w + gap) / (o.minW + gap)));
     const rows = Math.max(1, Math.floor((h + gap) / (o.h + gap)));
     const per = cols * rows, pages = Math.max(1, Math.ceil(list.length / per));
@@ -422,6 +423,7 @@ function render() {
   if (!isEditor() && ['admin', 'inbox'].includes(r.name)) { location.replace('#/'); return; }
   if (isEditor() && r.name === 'notes') { location.replace('#/inbox'); return; }
   UI.drawers = {}; UI.mainKey = null; UI.itemNav = null; UI.dirty = false;
+  if (document.body.classList.contains('menu-open')) { document.body.classList.remove('menu-open'); const mb = $('.menu-btn'); if (mb) { mb.textContent = '☰'; mb.setAttribute('aria-expanded', 'false'); } }
   $('#siteTitle').textContent = DATA.site.title;
   $('#siteSub').textContent = DATA.site.subtitle;
   renderChrome();
@@ -733,7 +735,7 @@ function viewToday(v, r) {
     </section>
     <div class="paged grow" id="pg-today"></div>`;
   paged('today-' + date, $('#pg-today'), tasks, {
-    minW: 520, h: 66, gap: 10,
+    cols: 1, h: 66, gap: 12,
     empty: isEditor() && isToday ? 'اضغط «＋ أضف من المشاريع» واختر ما ستعمل عليه اليوم' : 'لا مهام',
     render: x => taskRow(x, date, isToday),
   });
@@ -1232,6 +1234,7 @@ async function onClick(e) {
   switch (a) {
     case 'pg': return turnPage(el.dataset.key, +el.dataset.d);
     case 'pgto': return turnPage(el.dataset.key, 0, +el.dataset.p);
+    case 'menu': { const o = document.body.classList.toggle('menu-open'); el.setAttribute('aria-expanded', o); el.textContent = o ? '✕' : '☰'; return; }
     case 'filter': UI.filter = el.dataset.f; return render();
     case 'dfilter': UI.dfilter = el.dataset.f; return render();
     case 'logout':
