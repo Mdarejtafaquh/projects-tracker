@@ -181,6 +181,10 @@ function leafStep(n) {
 }
 const unitOf = p => (p && p.unit) || 'مرحلة';
 const findP = id => DATA.projects.find(p => p.id === id);
+const isTask = p => p && p.kind === 'task';
+const realProjects = () => DATA.projects.filter(p => !isTask(p));
+// المهمة المباشرة داخل مشروع كبير تُعامَل كخطوة واحدة
+const taskAsNode = p => ({ id: '', name: p.name, note: '', stages: [], children: [], status: p.status === 'done' ? 'done' : p.status === 'active' ? 'doing' : 'todo' });
 const secName = id => (DATA.sections.find(s => s.id === id) || {}).name || '';
 function groups() {
   const g = DATA.sections.map(s => ({ id: s.id, name: s.name, projects: sortedProjects(DATA.projects.filter(p => p.sectionId === s.id)) }));
@@ -215,7 +219,7 @@ function normalize(d) {
   d = d && typeof d === 'object' ? d : {};
   const site = Object.assign({ title: 'متابعة المشاريع', subtitle: 'لوحة متابعة الأعمال الجارية' }, d.site);
   const projects = (Array.isArray(d.projects) ? d.projects : []).map(p => ({
-    id: String(p.id || uid()), name: p.name || 'مشروع', desc: p.desc || '', unit: p.unit || '', sectionId: p.sectionId || '',
+    id: String(p.id || uid()), name: p.name || 'مشروع', desc: p.desc || '', unit: p.unit || '', sectionId: p.sectionId || '', kind: p.kind === 'task' ? 'task' : 'project',
     status: PSTATUS[p.status] ? p.status : 'queued', currentItemId: p.currentItemId || null,
     items: (Array.isArray(p.items) ? p.items : []).map(normNode),
   }));
@@ -649,10 +653,10 @@ function viewHome(v) {
   const day = DATA.days.filter(x => x.date <= T).pop() || null;
   const tasks = dayTasks(day);
   const done = tasks.filter(x => nodeDone(x.r.n)).length;
-  const act = DATA.projects.filter(p => p.status === 'active').length;
+  const act = realProjects().filter(p => p.status === 'active').length, nTask = DATA.projects.length - realProjects().length;
   v.innerHTML = `<section class="home2">
     <div class="secs">
-      <div class="page-h"><div><h2>المشاريع</h2><p>${num(DATA.sections.length)} مشروع كبير · ${num(DATA.projects.length)} مشروع · ${num(act)} جارٍ العمل</p></div></div>
+      <div class="page-h"><div><h2>المشاريع</h2><p>${num(DATA.sections.length)} مشروع كبير · ${num(realProjects().length)} مشروع${nTask ? ` · ${num(nTask)} مهمة` : ''} · ${num(act)} جارٍ العمل</p></div></div>
       <div class="paged grow" id="pg-secs"></div>
     </div>
     <aside class="card tcard">
@@ -664,7 +668,7 @@ function viewHome(v) {
   </section>`;
   paged('tmini', $('#pg-tmini'), tasks, {
     cols: 1, h: 50, gap: 6, empty: isEditor() ? 'افتح «جدول اليوم» وأضف مهامك' : 'لم يُضَف جدول بعد',
-    render: x => { const dn = nodeDone(x.r.n); return `<a class="tmini ${dn ? 'done' : ''}" href="#/p/${x.r.p.id}/v/${x.r.n.id}"><span class="tck sm">${dn ? '✓' : ''}</span><div><b>${esc(x.r.n.name)}</b><small>${esc(x.r.p.name)}</small></div></a>`; },
+    render: x => { const dn = nodeDone(x.r.n); return `<a class="tmini ${dn ? 'done' : ''}" href="${x.r.task ? '#/s/' + (x.r.p.sectionId || 'other') : `#/p/${x.r.p.id}/v/${x.r.n.id}`}"><span class="tck sm">${dn ? '✓' : ''}</span><div><b>${esc(x.r.n.name)}</b><small>${esc(x.r.task ? (secName(x.r.p.sectionId) || 'مهمة') : x.r.p.name)}</small></div></a>`; },
   });
   const so = {
     minW: 340, h: 210, gap: 14, fill: true, render: g => secCard(g, so.rowH),
@@ -679,7 +683,7 @@ function secCard(g, hh) {
   return `<article class="card scard">
     <div class="sc-h"><a href="#/s/${sid}"><h3>${esc(g.name)}</h3></a><span class="sc-p">${num(P(f))}٪</span></div>
     ${bar(f)}
-    <div class="sc-list">${shown.map(p => { const pf = projectProgress(p); return `<a class="sc-row" href="#/p/${p.id}"><span class="sc-n">${esc(p.name)}</span>${pill(p.status)}<span class="sc-pct">${num(P(pf))}٪</span>${bar(pf)}</a>`; }).join('') || '<p class="hint">لا مشاريع بداخله بعد</p>'}</div>
+    <div class="sc-list">${shown.map(p => { if (isTask(p)) { const dn = p.status === 'done'; return `<div class="sc-row sc-task ${dn ? 'done' : ''}"><span class="tck sm">${dn ? '✓' : ''}</span><span class="sc-n">${esc(p.name)}</span><span class="kind-tag t">مهمة</span></div>`; } const pf = projectProgress(p); return `<a class="sc-row" href="#/p/${p.id}"><span class="sc-n">${esc(p.name)}</span>${pill(p.status)}<span class="sc-pct">${num(P(pf))}٪</span>${bar(pf)}</a>`; }).join('') || '<p class="hint">لم يُضَف شيء بداخله بعد</p>'}</div>
     ${more > 0 ? `<a class="sc-more" href="#/s/${sid}">+ ${num(more)} ${more === 1 ? 'مشروع آخر' : 'مشاريع أخرى'} ←</a>` : ''}
   </article>`;
 }
@@ -689,12 +693,16 @@ function viewSection(v, r) {
   v.innerHTML = `<div class="crumbs"><a href="#/">الرئيسية</a><span>‹</span><b>${esc(g.name)}</b></div>
     <div class="page-h"><div><h2>${esc(g.name)}</h2><p>${num(g.projects.length)} مشروع · الإنجاز ${num(P(groupProgress(g)))}٪</p></div></div>
     <div class="paged grow" id="pg-sec"></div>`;
-  paged('sec-' + r.sid, $('#pg-sec'), g.projects, { minW: 300, h: 196, gap: 16, render: projectCard, empty: 'لا مشاريع بداخله بعد' });
+  paged('sec-' + r.sid, $('#pg-sec'), g.projects, { minW: 300, h: 196, gap: 16, render: p => isTask(p) ? taskCard(p) : projectCard(p), empty: 'لم يُضَف شيء بداخله بعد' });
   UI.mainKey = 'sec-' + r.sid;
 }
 
 /* =================== جدول اليوم =================== */
-const taskNode = (d, t) => { const p = d.projects.find(x => x.id === t.pid), l = p && locate(p, t.iid); return l ? { p, l, n: l.node } : null; };
+const taskNode = (d, t) => {
+  const p = d.projects.find(x => x.id === t.pid); if (!p) return null;
+  if (isTask(p)) return t.iid ? null : { p, l: { path: [] }, n: taskAsNode(p), task: true };
+  const l = locate(p, t.iid); return l ? { p, l, n: l.node } : null;
+};
 const dayTasks = day => day ? day.tasks.map(t => ({ t, r: taskNode(DATA, t) })).filter(x => x.r) : [];
 // يُنشئ جدول اليوم وينقل إليه ما لم يتمّ من آخر جدول قبله
 function ensureDay(d, date) {
@@ -744,13 +752,13 @@ function viewToday(v, r) {
 function taskRow(x, date, isToday) {
   const { p, l, n } = x.r, dn = nodeDone(n), grp = isGroup(n);
   const ids = `data-pid="${p.id}" data-iid="${n.id}"`;
-  const path = [secName(p.sectionId), p.name, ...l.path.map(a => a.name)].filter(Boolean).map(esc).join(' ‹ ');
+  const path = (x.r.task ? [secName(p.sectionId), 'مهمة'] : [secName(p.sectionId), p.name, ...l.path.map(a => a.name)]).filter(Boolean).map(esc).join(' ‹ ');
   const ck = grp ? `<span class="tck pct">${num(P(nodeProgress(n)))}٪</span>`
     : isEditor() ? `<button class="tck" data-act="tick" ${ids} title="${dn ? 'إلغاء العلامة' : 'تمّت'}">${dn ? '✓' : ''}</button>`
     : `<span class="tck">${dn ? '✓' : ''}</span>`;
   return `<div class="trow ${dn ? 'done' : ''}">
     ${ck}
-    <a class="tmain" href="#/p/${p.id}/v/${n.id}"><b>${esc(n.name)}</b><small>${path}</small></a>
+    <a class="tmain" ${x.r.task ? (p.sectionId ? `href="#/s/${p.sectionId}"` : '') : `href="#/p/${p.id}/v/${n.id}"`}><b>${esc(n.name)}</b><small>${path}</small></a>
     ${x.t.since < date ? `<span class="tag-carry" title="لم تتمّ في جدول سابق فنُقلت">منقولة من ${fmtDate(x.t.since, true)}</span>` : ''}
     ${isEditor() && isToday ? `<button class="ico danger" data-act="untask" ${ids} data-date="${date}" title="إزالة من الجدول">✕</button>` : ''}
   </div>`;
@@ -765,7 +773,12 @@ function drawPick() {
   const T = today(), day = DATA.days.find(x => x.date === T);
   const inDay = new Set((day ? day.tasks : []).map(t => t.pid + ':' + t.iid));
   const p = findP(UI.pickPid);
-  const opts = groups().map(g => `<optgroup label="${esc(g.name)}">${g.projects.map(q => `<option value="${q.id}" ${q.id === UI.pickPid ? 'selected' : ''}>${esc(q.name)}</option>`).join('')}</optgroup>`).join('');
+  const opts = groups().map(g => `<optgroup label="${esc(g.name)}">${g.projects.map(q => `<option value="${q.id}" ${q.id === UI.pickPid ? 'selected' : ''}>${isTask(q) ? 'مهمة: ' : ''}${esc(q.name)}</option>`).join('')}</optgroup>`).join('');
+  let taskPick = '';
+  if (p && isTask(p)) {
+    const key = p.id + ':', inn = inDay.has(key), dn = p.status === 'done';
+    taskPick = `<label class="pk-l ${dn ? 'dn' : ''}" style="--d:0"><input type="checkbox" data-pk="${key}" ${inn || UI.pick.has(key) ? 'checked' : ''} ${inn || dn ? 'disabled' : ''}><span>${esc(p.name)}</span><small>${inn ? 'في الجدول' : dn ? '✓ تمّت' : 'مهمة'}</small></label>`;
+  }
   const rows = (list, dp) => list.map(n => {
     if (isGroup(n)) return `<div class="pk-g" style="--d:${dp}">${esc(n.name)}</div>${rows(kids(n), dp + 1)}`;
     const key = p.id + ':' + n.id, inn = inDay.has(key), dn = nodeDone(n);
@@ -773,8 +786,8 @@ function drawPick() {
   }).join('');
   $('#dlg').innerHTML = `<form method="dialog" class="modal" style="width:min(640px,94vw)">
     <div class="m-h"><h3>أضف لجدول اليوم</h3><button class="ico" value="close" aria-label="إغلاق">✕</button></div>
-    <label class="fl">المشروع<select id="pkProj">${opts || '<option value="">لا مشاريع بعد</option>'}</select></label>
-    <div class="pk-tree">${p ? (p.items.length ? rows(p.items, 0) : '<p class="hint">لا توجد مراحل في هذا المشروع بعد.</p>') : '<p class="hint">لا توجد مشاريع بعد.</p>'}</div>
+    <label class="fl">المشروع أو المهمة<select id="pkProj">${opts || '<option value="">لا مشاريع بعد</option>'}</select></label>
+    <div class="pk-tree">${p && isTask(p) ? taskPick : p ? (p.items.length ? rows(p.items, 0) : '<p class="hint">لا توجد مراحل في هذا المشروع بعد.</p>') : '<p class="hint">لا توجد مشاريع بعد.</p>'}</div>
     <div class="m-f"><span class="hint" style="margin:0">المختار: <b id="pkCount">${num(UI.pick.size)}</b></span><span class="sp"></span><button class="btn ghost" value="close">إلغاء</button><button type="button" class="btn primary" id="pkAdd" data-act="pick-add" ${UI.pick.size ? '' : 'disabled'}>إضافة للجدول</button></div>
   </form>`;
 }
@@ -791,13 +804,17 @@ function pickAdd() {
   toast(`أُضيف ${num(items.length)} إلى جدول اليوم ✓`, 'ok');
 }
 
+function taskCard(p) {
+  const dn = p.status === 'done';
+  return `<div class="card pcard tcard2 ${dn ? 'done' : ''}"><div class="pc-head"><span class="kind-tag t">مهمة</span></div><h3>${esc(p.name)}</h3><div class="tc2"><span class="tck">${dn ? '✓' : ''}</span><b>${dn ? 'تمّت' : p.status === 'active' ? 'جارية الآن' : 'لم تبدأ'}</b></div></div>`;
+}
 function projectCrumb(p) {
   const s = DATA.sections.find(x => x.id === p.sectionId);
   return s ? `<a href="#/s/${s.id}">${esc(s.name)}</a>` : '<a href="#/projects">المشاريع</a>';
 }
 function viewProjects(v) {
   const f = UI.filter;
-  const all = sortedProjects(DATA.projects);
+  const all = sortedProjects(realProjects());
   const list = all.filter(p => f === 'all' || p.status === f);
   const opts = [['all', 'الكل'], ...Object.entries(PSTATUS).map(([k, s]) => [k, s.label])];
   v.innerHTML = `<div class="page-h">
@@ -805,7 +822,7 @@ function viewProjects(v) {
       <div class="filters">${opts.map(([k, l]) => { const c = k === 'all' ? all.length : all.filter(p => p.status === k).length; return `<button data-act="filter" data-f="${k}" class="${f === k ? 'on' : ''}">${l}<small>${num(c)}</small></button>`; }).join('')}</div>
     </div>
     <div class="paged grow" id="pg-projects"></div>`;
-  paged('projects-' + f, $('#pg-projects'), list, { minW: 300, h: 196, gap: 16, render: projectCard, empty: DATA.projects.length ? 'لا مشاريع في هذا التصنيف' : 'لا مشاريع بعد' });
+  paged('projects-' + f, $('#pg-projects'), list, { minW: 300, h: 196, gap: 16, render: projectCard, empty: all.length ? 'لا مشاريع في هذا التصنيف' : 'لا مشاريع بعد' });
   UI.mainKey = 'projects-' + f;
 }
 function projectCard(p) {
@@ -1036,7 +1053,8 @@ function openReply(id) {
 function viewAdmin(v) {
   let sel = UI.adminSel;
   const ok = sel === 'settings' || (sel && sel.startsWith('s:') && DATA.sections.some(s => 's:' + s.id === sel)) || (sel && findP(sel));
-  if (!ok) sel = DATA.sections[0] ? 's:' + DATA.sections[0].id : (DATA.projects[0]?.id || null);
+  if (ok && sel !== 'settings' && !sel.startsWith('s:') && isTask(findP(sel))) { const t = findP(sel); sel = t.sectionId ? 's:' + t.sectionId : null; }
+  if (!ok) sel = DATA.sections[0] ? 's:' + DATA.sections[0].id : (realProjects()[0]?.id || null);
   UI.adminSel = sel;
   const nNew = newDirs().length;
   const G = groups();
@@ -1052,7 +1070,7 @@ function viewAdmin(v) {
         <h4>المشاريع</h4>
         ${G.map(g => `<div class="agrp">
           ${g.id ? `<button class="aitem asec ${sel === 's:' + g.id ? 'on' : ''}" data-act="asel" data-id="s:${g.id}"><span>${esc(g.name)}</span><small>${num(g.projects.length)}</small></button>` : `<div class="asec-x">${esc(g.name)}</div>`}
-          ${g.projects.map(p => `<button class="aitem sub ${sel === p.id ? 'on' : ''}" data-act="asel" data-id="${p.id}"><span>${esc(p.name)}</span>${pill(p.status)}</button>`).join('')}
+          ${g.projects.filter(p => !isTask(p)).map(p => `<button class="aitem sub ${sel === p.id ? 'on' : ''}" data-act="asel" data-id="${p.id}"><span>${esc(p.name)}</span>${pill(p.status)}</button>`).join('')}
         </div>`).join('') || '<p class="hint" style="margin:4px 8px">لا مشاريع بعد</p>'}
         <div class="anew"><input id="newSection" placeholder="اسم مشروع كبير جديد" data-enter="add-section"><button class="btn sm primary" data-act="add-section">إضافة</button></div>
         <hr>
@@ -1066,20 +1084,33 @@ function showEd() { if (innerWidth <= 860) $('.aed')?.scrollIntoView({ behavior:
 function sectionEd(sid) {
   const s = DATA.sections.find(x => x.id === sid);
   const ps = sortedProjects(DATA.projects.filter(p => p.sectionId === sid));
+  const row = (p, k) => isTask(p)
+    ? `<div class="lv-row is-task">
+        <span class="inum">${num(k + 1)}</span>
+        <span class="kind-tag t">مهمة</span>
+        <input data-bind="p.name" data-pid="${p.id}" value="${esc(p.name)}" aria-label="اسم المهمة">
+        <button class="chip ${p.status === 'done' ? 'done' : p.status === 'active' ? 'doing' : 'todo'}" data-act="ptick" data-pid="${p.id}" title="اضغط لتغيير الحالة">${p.status === 'done' ? '✓ تمّت' : p.status === 'active' ? '● جارية' : 'لم تبدأ'}</button>
+        <button class="ico danger" data-act="del-project" data-pid="${p.id}" title="حذف">✕</button>
+      </div>`
+    : `<div class="lv-row">
+        <span class="inum">${num(k + 1)}</span>
+        <span class="kind-tag">مشروع</span>
+        <span class="lv-name">${esc(p.name)}</span>
+        ${pill(p.status)}
+        <span class="lv-pct">${num(P(projectProgress(p)))}٪</span>
+        <button class="btn sm lv-open" data-act="asel" data-id="${p.id}">فتح ←</button>
+      </div>`;
   return `<div class="ed-h">
       <input class="title-in" data-bind="sec.name" data-sid="${sid}" value="${esc(s.name)}" aria-label="اسم المشروع الكبير">
       <button class="btn ghost danger sm" data-act="del-section" data-sid="${sid}">حذف</button>
     </div>
     <div class="ed-sec">
-      <h4 class="lv-title">المشاريع داخل «${esc(s.name)}»</h4>
-      <div class="lv-list">${ps.map((p, k) => `<div class="lv-row">
-        <span class="inum">${num(k + 1)}</span>
-        <span class="lv-name">${esc(p.name)}</span>
-        ${pill(p.status)}
-        <span class="lv-pct">${num(P(projectProgress(p)))}٪</span>
-        <button class="btn sm lv-open" data-act="asel" data-id="${p.id}">فتح ←</button>
-      </div>`).join('') || '<p class="hint" style="margin:6px 0">لا توجد مشاريع بعد.</p>'}</div>
-      <div class="lv-add"><input id="newProject" placeholder="اسم المشروع" data-enter="add-project" data-sid="${sid}"><button class="btn primary" data-act="add-project" data-sid="${sid}">＋ إضافة مشروع</button></div>
+      <h4 class="lv-title">داخل «${esc(s.name)}»</h4>
+      <div class="lv-list">${ps.map(row).join('') || '<p class="hint" style="margin:6px 0">لم يُضَف شيء بعد.</p>'}</div>
+      <div class="lv-add"><input id="newProject" placeholder="الاسم" data-enter="add-project" data-sid="${sid}">
+        <button class="btn primary" data-act="add-project" data-sid="${sid}" data-kind="project">＋ مشروع</button>
+        <button class="btn primary alt" data-act="add-project" data-sid="${sid}" data-kind="task">＋ مهمة</button></div>
+      <p class="hint" style="margin:8px 2px 0">المشروع له محتوى ومراحل بداخله، والمهمة تُعلَّم ✓ مباشرة.</p>
     </div>`;
 }
 function addSection() {
@@ -1183,17 +1214,25 @@ function setNodeStatus(d, pid, iid, st, m) {
   else if (was === 'done') d.log = d.log.filter(l => !(l.iid === iid && !l.sid));
   if (st === 'doing') p.currentItemId = iid;
 }
+function setTaskStatus(d, pid, st, m) {
+  const p = d.projects.find(x => x.id === pid);
+  if (!p || p.status === st) return;
+  const was = p.status;
+  p.status = st;
+  if (st === 'done') { d.log = d.log.filter(l => !(l.pid === pid && !l.iid)); d.log.unshift({ id: m.logId, date: m.now, pid, iid: '', sid: '', project: secName(p.sectionId) || p.name, item: p.name, stage: '' }); d.log = d.log.slice(0, 300); }
+  else if (was === 'done') d.log = d.log.filter(l => !(l.pid === pid && !l.iid));
+}
 const meta = () => ({ logId: uid(), now: nowIso(), day: today() });
 function moveIn(arr, id, dir) {
   const k = arr.findIndex(x => x.id === id), j = k + dir;
   if (k < 0 || j < 0 || j >= arr.length) return;
   [arr[k], arr[j]] = [arr[j], arr[k]];
 }
-function addProject(sid) {
+function addProject(sid, kind) {
   const inp = $('#newProject'), name = inp?.value.trim();
-  if (!name) { inp?.focus(); return toast('اكتب اسم المشروع أولًا'); }
-  const id = uid();
-  mutate(d => { if (!d.projects.some(x => x.id === id)) d.projects.push({ id, name, desc: '', unit: '', sectionId: sid || '', status: 'queued', currentItemId: null, items: [] }); });
+  if (!name) { inp?.focus(); return toast('اكتب الاسم أولًا'); }
+  const id = uid(), k = kind === 'task' ? 'task' : 'project';
+  mutate(d => { if (!d.projects.some(x => x.id === id)) d.projects.push({ id, name, desc: '', unit: '', sectionId: sid || '', kind: k, status: 'queued', currentItemId: null, items: [] }); });
   renderKeep();
   setTimeout(() => $('#newProject')?.focus(), 30);
 }
@@ -1284,7 +1323,7 @@ async function onClick(e) {
     }
     case 'asel': UI.adminSel = id; UI.adminNode = null; render(); return showEd();
     case 'anode': UI.adminNode = id || null; render(); return showEd();
-    case 'add-project': return addProject(el.dataset.sid);
+    case 'add-project': return addProject(el.dataset.sid, el.dataset.kind);
     case 'add-section': return addSection();
     case 'del-section': {
       const sid = el.dataset.sid, n = DATA.projects.filter(p => p.sectionId === sid).length;
@@ -1326,12 +1365,18 @@ async function onClick(e) {
       break;
     }
     case 'del-project':
-      if (!confirm(`حذف مشروع «${P_.name}» بكل مراحله نهائيًا؟`)) return;
+      if (!confirm(isTask(P_) ? `حذف مهمة «${P_.name}»؟` : `حذف مشروع «${P_.name}» بكل مراحله نهائيًا؟`)) return;
       UI.adminSel = null;
       mutate(d => { d.projects = d.projects.filter(x => x.id !== pid); d.log = d.log.filter(l => l.pid !== pid); });
       break;
     case 'add-stage': return addStage(pid);
+    case 'ptick': {
+      const st = { queued: 'active', paused: 'active', active: 'done', done: 'queued' }[P_.status] || 'active', m = meta();
+      mutate(d => setTaskStatus(d, pid, st, m));
+      break;
+    }
     case 'tick': {
+      if (isTask(P_)) { const st = P_.status === 'done' ? 'queued' : 'done', m = meta(); mutate(d => setTaskStatus(d, pid, st, m)); return renderKeep(); }
       const { i: n0 } = find(DATA, pid, iid); if (!n0) return;
       const st = nodeDone(n0) ? 'todo' : 'done', m = meta();
       mutate(d => setNodeStatus(d, pid, iid, st, m));
