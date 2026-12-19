@@ -815,7 +815,7 @@ function projectCard(p) {
   const now = p.items.length && delivered === p.items.length ? 'اكتمل المشروع كله'
     : cl ? `${p.status === 'active' ? 'الآن' : 'متوقف عند'}: <b>${esc(pathName(p, cl.n.id))}</b>${s && cl.n.stages.length ? ' ← ' + esc(s.label) : ''}` : 'لم تُضَف مراحل بعد';
   return `<a class="card pcard" href="#/p/${p.id}">
-    <div class="pc-head">${pill(p.status)}<span class="pc-count">${num(delivered)} من ${num(p.items.length)} ${esc(unitOf(p))} مكتملة</span></div>
+    <div class="pc-head">${pill(p.status)}<span class="pc-count">مكتمل ${num(delivered)} من ${num(p.items.length)}</span></div>
     <h3>${esc(p.name)}</h3>
     ${p.desc ? `<p class="desc">${esc(p.desc)}</p>` : '<p class="desc">&nbsp;</p>'}
     ${bar(f)}
@@ -853,7 +853,7 @@ function countsBox(list) {
     <div class="ms"><b>${num(list.length - done - prog)}</b><span>لم يبدأ</span></div>
   </div>`;
 }
-const legendHTML = '<div class="legend"><span><i class="l-done"></i>تمّت</span><span><i class="l-doing"></i>جارية الآن</span><span><i class="l-todo"></i>لم تبدأ</span><span class="sp"></span><span>اضغط على أي مرحلة لفتح تفاصيلها</span></div>';
+const legendHTML = '<div class="legend"><span><i class="l-done"></i>تمّت</span><span><i class="l-doing"></i>جارية الآن</span><span><i class="l-todo"></i>لم تبدأ</span><span class="sp"></span><span>اضغط على أي سطر لفتح تفاصيله</span></div>';
 
 function viewProject(v, r) {
   const p = findP(r.pid);
@@ -1061,6 +1061,8 @@ function viewAdmin(v) {
       <section class="card aed">${sel === 'settings' ? settingsEd() : sel && sel.startsWith('s:') ? sectionEd(sel.slice(2)) : projectEd(findP(sel))}</section>
     </div>`;
 }
+// على الشاشات الضيقة: انزل مباشرة إلى محتوى ما اخترته
+function showEd() { if (innerWidth <= 860) $('.aed')?.scrollIntoView({ behavior: 'smooth', block: 'start' }); }
 function sectionEd(sid) {
   const s = DATA.sections.find(x => x.id === sid);
   const ps = sortedProjects(DATA.projects.filter(p => p.sectionId === sid));
@@ -1122,7 +1124,7 @@ function projectEd(p) {
       <span class="inum">${num(k + 1)}</span>
       <input data-bind="i.name" ${ids} value="${esc(n.name)}" aria-label="اسم المرحلة">
       ${st}
-      <button class="btn sm lv-open" data-act="anode" data-id="${n.id}">${c ? `مراحلها الفرعية (${num(c)})` : 'مراحل فرعية'} ←</button>
+      <button class="btn sm lv-open" data-act="anode" data-id="${n.id}">${lvl ? (c ? `مراحل فرعية (${num(c)})` : 'مراحل فرعية') : (c ? `مراحله (${num(c)})` : 'مراحله')} ←</button>
       <button class="ico" data-act="move" ${ids} data-d="-1" title="لأعلى" ${k === 0 ? 'disabled' : ''}>↑</button>
       <button class="ico" data-act="move" ${ids} data-d="1" title="لأسفل" ${k === list.length - 1 ? 'disabled' : ''}>↓</button>
       <button class="ico danger" data-act="del-item" ${ids} title="حذف">✕</button>
@@ -1130,9 +1132,9 @@ function projectEd(p) {
   }).join('');
   return `${l || DATA.sections.some(x => x.id === p.sectionId) ? crumbs : ''}${head}
     <div class="ed-sec">
-      <h4 class="lv-title">${lvl ? `المراحل الفرعية داخل «${esc(lvl.name)}»` : 'مراحل المشروع'}</h4>
-      <div class="lv-list">${rows || '<p class="hint" style="margin:6px 0">لا توجد مراحل بعد.</p>'}</div>
-      <div class="lv-add"><input id="newStage" placeholder="اسم المرحلة" data-enter="add-stage" data-pid="${p.id}"><button class="btn primary" data-act="add-stage" data-pid="${p.id}">＋ إضافة مرحلة</button></div>
+      <h4 class="lv-title">${lvl ? `مراحل «${esc(lvl.name)}»` : `محتوى «${esc(p.name)}»`}</h4>
+      <div class="lv-list">${rows || `<p class="hint" style="margin:6px 0">${lvl ? 'لا توجد مراحل بعد.' : 'لم يُضَف شيء بعد.'}</p>`}</div>
+      <div class="lv-add"><input id="newStage" placeholder="${lvl ? 'اسم المرحلة' : 'الاسم'}" data-enter="add-stage" data-pid="${p.id}"><button class="btn primary" data-act="add-stage" data-pid="${p.id}">${lvl ? '＋ إضافة مرحلة' : '＋ إضافة'}</button></div>
     </div>`;
 }
 function settingsEd() {
@@ -1280,8 +1282,8 @@ async function onClick(e) {
       UI.adminSel = pid; UI.adminNode = l ? (isGroup(l.node) ? l.node.id : (l.path.length ? l.path[l.path.length - 1].id : null)) : null;
       location.hash = '#/admin'; return;
     }
-    case 'asel': UI.adminSel = id; UI.adminNode = null; return render();
-    case 'anode': UI.adminNode = id || null; return render();
+    case 'asel': UI.adminSel = id; UI.adminNode = null; render(); return showEd();
+    case 'anode': UI.adminNode = id || null; render(); return showEd();
     case 'add-project': return addProject(el.dataset.sid);
     case 'add-section': return addSection();
     case 'del-section': {
